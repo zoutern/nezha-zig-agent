@@ -1,0 +1,801 @@
+//! agent 配置：config.yml（可执行文件同目录）+ NZ_* 环境变量覆盖。
+//! 字段名与 Go agent 的 koanf 标签一致；YAML 解析覆盖 agent 用到的扁平结构
+//! （标量 / 字符串列表 / 字符串-布尔 map）。
+
+const std = @import("std");
+const posix = std.posix;
+const compat = @import("compat.zig");
+
+pub const Config = struct {
+    debug: bool = false,
+    server: []const u8 = "",
+    client_secret: []const u8 = "",
+    uuid: []const u8 = "",
+
+    hard_drive_partition_allowlist: []const []const u8 = &.{},
+    nic_allowlist: []const NicEntry = &.{},
+    dns: []const []const u8 = &.{},
+    gpu: bool = false,
+    temperature: bool = false,
+    skip_connection_count: bool = false,
+    skip_procs_count: bool = false,
+    /// 与 Go agent 默认值(false, 自动更新开启)不同：zig 版二进制版本号与官方
+    /// 发版独立，自动更新会用官方二进制替换自身，因此默认关闭（显式 opt-in）。
+    disable_auto_update: bool = true,
+    disable_force_update: bool = false,
+    disable_command_execute: bool = false,
+    report_delay: u32 = 3,
+    tls: bool = false,
+    insecure_tls: bool = false,
+    use_ipv6_country_code: bool = false,
+    use_gitee_to_upgrade: bool = false,
+    use_atomgit_to_upgrade: bool = false,
+    disable_nat: bool = false,
+    disable_send_query: bool = false,
+    ip_report_period: u32 = 1800,
+    self_update_period: u32 = 0,
+    custom_ip_api: []const []const u8 = &.{},
+
+    /// 配置文件路径（Save 用）
+    file_path: []const u8 = "",
+};
+
+pub const NicEntry = struct {
+    name: []const u8,
+    allow: bool,
+};
+
+const ParseError = error{ OutOfMemory, InvalidConfig };
+
+/// 读取配置：先 YAML 文件（存在时），后 NZ_* 环境变量覆盖。
+/// file_path 为配置文件路径；分配的内存来自 alloc（进程生命周期）。
+pub fn load(alloc: std.mem.Allocator, file_path: []const u8) ParseError!Config {
+    var cfg = Config{};
+    cfg.file_path = alloc.dupe(u8, file_path) catch return error.OutOfMemory;
+
+    if (readFileAlloc(alloc, file_path)) |content| {
+        defer alloc.free(content);
+        try parseYamlInto(alloc, &cfg, content);
+    }
+
+    applyEnv(alloc, &cfg) catch return error.OutOfMemory;
+
+    if (cfg.uuid.len == 0) {
+        cfg.uuid = generateUuid(alloc) catch return error.OutOfMemory;
+        save(alloc, &cfg) catch {};
+    }
+
+    // 默认值（对齐 Go ValidateConfig；server/secret 的非空校验在 flag 覆盖后进行）
+    validate(&cfg) catch return error.InvalidConfig;
+    return cfg;
+}
+
+/// 对齐 Go ValidateConfig 的取值规整与校验（不含 server/secret/uuid 非空校验）。
+pub fn validate(cfg: *Config) !void {
+    if (cfg.report_delay == 0) cfg.report_delay = 3;
+    if (cfg.report_delay < 1 or cfg.report_delay > 4) return error.InvalidReportDelay;
+    if (cfg.ip_report_period == 0) {
+        cfg.ip_report_period = 1800;
+    } else if (cfg.ip_report_period < 30) {
+        cfg.ip_report_period = 30;
+    }
+    for (cfg.custom_ip_api) |api_url| {
+        if (!hasHttpScheme(api_url)) return error.InvalidCustomIPApi;
+    }
+}
+
+fn hasHttpScheme(url: []const u8) bool {
+    const scheme_end = std.mem.indexOf(u8, url, "://") orelse return false;
+    const scheme = url[0..scheme_end];
+    return std.mem.eql(u8, scheme, "http") or std.mem.eql(u8, scheme, "https");
+}
+
+/// CLI 参数覆盖配置（urfave/cli 语义：命令行 > 配置文件）
+pub fn overrideFromFlags(cfg: *Config, server: ?[]const u8, secret: ?[]const u8, uuid: ?[]const u8, tls: ?bool, debug: ?bool) void {
+    if (server) |v| cfg.server = v;
+    if (secret) |v| cfg.client_secret = v;
+    if (uuid) |v| cfg.uuid = v;
+    if (tls) |v| {
+        cfg.tls = v;
+        if (!v) cfg.insecure_tls = false;
+    }
+    if (debug) |v| cfg.debug = v;
+}
+
+// ---------------------------------------------------------------------------
+// 极简 YAML 解析：key: value / key: + "- item" 列表 / key: + "name: bool" map
+
+fn parseYamlInto(alloc: std.mem.Allocator, cfg: *Config, content: []const u8) ParseError!void {
+    var current_list_key: ?[]const u8 = null;
+    var current_map_key: ?[]const u8 = null;
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer list.deinit(alloc);
+    var map: std.ArrayList(NicEntry) = .empty;
+    errdefer map.deinit(alloc);
+
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+
+        // 缩进子项（列表 "- item" 或 map "name: value"）
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        const is_indented = trimmed.len < line.len;
+        if (is_indented and std.mem.startsWith(u8, trimmed, "- ")) {
+            const item = std.mem.trim(u8, trimmed[2..], " \"'");
+            if (current_list_key) |key| {
+                appendListValue(alloc, cfg, key, item) catch return error.OutOfMemory;
+            }
+            continue;
+        }
+
+        // 缩进的 map 子项 "  name: true"
+        if (is_indented and std.mem.indexOfScalar(u8, trimmed, ':') != null) {
+            if (current_map_key) |key| {
+                const colon = std.mem.indexOfScalar(u8, trimmed, ':').?;
+                const name = std.mem.trim(u8, trimmed[0..colon], " \"'");
+                const value = std.mem.trim(u8, trimmed[colon + 1 ..], " \"'");
+                if (std.mem.eql(u8, key, "nic_allowlist")) {
+                    cfg.nic_allowlist = appendSlice(NicEntry, alloc, cfg.nic_allowlist, .{
+                        .name = alloc.dupe(u8, name) catch return error.OutOfMemory,
+                        .allow = boolish(value),
+                    }) catch return error.OutOfMemory;
+                }
+            }
+            continue;
+        }
+
+        // 顶层 "key: value"
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const key = std.mem.trim(u8, line[0..colon], " ");
+        const value_raw = std.mem.trim(u8, line[colon + 1 ..], " ");
+
+        current_list_key = null;
+        current_map_key = null;
+
+        if (value_raw.len == 0) {
+            // 列表或空值：后面的 "- item" 归属此 key
+            if (std.mem.eql(u8, key, "hard_drive_partition_allowlist") or
+                std.mem.eql(u8, key, "dns") or std.mem.eql(u8, key, "custom_ip_api"))
+            {
+                current_list_key = alloc.dupe(u8, key) catch return error.OutOfMemory;
+            } else if (std.mem.eql(u8, key, "nic_allowlist")) {
+                current_map_key = key;
+            }
+            continue;
+        }
+        const value = std.mem.trim(u8, value_raw, "\"'");
+        setValue(alloc, cfg, key, value) catch return error.OutOfMemory;
+    }
+}
+
+fn appendSlice(comptime T: type, alloc: std.mem.Allocator, old: []const T, item: T) ![]const T {
+    var list: std.ArrayList(T) = .empty;
+    try list.appendSlice(alloc, old);
+    try list.append(alloc, item);
+    return list.toOwnedSlice(alloc);
+}
+
+fn appendListValue(alloc: std.mem.Allocator, cfg: *Config, key: []const u8, item: []const u8) !void {
+    const duped = try alloc.dupe(u8, item);
+    if (std.mem.eql(u8, key, "hard_drive_partition_allowlist")) {
+        cfg.hard_drive_partition_allowlist = try appendSlice([]const u8, alloc, cfg.hard_drive_partition_allowlist, duped);
+    } else if (std.mem.eql(u8, key, "dns")) {
+        cfg.dns = try appendSlice([]const u8, alloc, cfg.dns, duped);
+    } else if (std.mem.eql(u8, key, "custom_ip_api")) {
+        cfg.custom_ip_api = try appendSlice([]const u8, alloc, cfg.custom_ip_api, duped);
+    }
+}
+
+fn setValue(alloc: std.mem.Allocator, cfg: *Config, key: []const u8, value: []const u8) !void {
+    if (std.mem.eql(u8, key, "debug")) {
+        cfg.debug = boolish(value);
+    } else if (std.mem.eql(u8, key, "server")) {
+        cfg.server = try alloc.dupe(u8, value);
+    } else if (std.mem.eql(u8, key, "client_secret")) {
+        cfg.client_secret = try alloc.dupe(u8, value);
+    } else if (std.mem.eql(u8, key, "uuid")) {
+        cfg.uuid = try alloc.dupe(u8, value);
+    } else if (std.mem.eql(u8, key, "gpu")) {
+        cfg.gpu = boolish(value);
+    } else if (std.mem.eql(u8, key, "temperature")) {
+        cfg.temperature = boolish(value);
+    } else if (std.mem.eql(u8, key, "skip_connection_count")) {
+        cfg.skip_connection_count = boolish(value);
+    } else if (std.mem.eql(u8, key, "skip_procs_count")) {
+        cfg.skip_procs_count = boolish(value);
+    } else if (std.mem.eql(u8, key, "disable_auto_update")) {
+        cfg.disable_auto_update = boolish(value);
+    } else if (std.mem.eql(u8, key, "disable_force_update")) {
+        cfg.disable_force_update = boolish(value);
+    } else if (std.mem.eql(u8, key, "disable_command_execute")) {
+        cfg.disable_command_execute = boolish(value);
+    } else if (std.mem.eql(u8, key, "report_delay")) {
+        cfg.report_delay = std.fmt.parseInt(u32, value, 10) catch cfg.report_delay;
+    } else if (std.mem.eql(u8, key, "tls")) {
+        cfg.tls = boolish(value);
+    } else if (std.mem.eql(u8, key, "insecure_tls")) {
+        cfg.insecure_tls = boolish(value);
+        if (cfg.insecure_tls) cfg.tls = true;
+    } else if (std.mem.eql(u8, key, "use_ipv6_country_code")) {
+        cfg.use_ipv6_country_code = boolish(value);
+    } else if (std.mem.eql(u8, key, "use_gitee_to_upgrade")) {
+        cfg.use_gitee_to_upgrade = boolish(value);
+    } else if (std.mem.eql(u8, key, "use_atomgit_to_upgrade")) {
+        cfg.use_atomgit_to_upgrade = boolish(value);
+    } else if (std.mem.eql(u8, key, "disable_nat")) {
+        cfg.disable_nat = boolish(value);
+    } else if (std.mem.eql(u8, key, "disable_send_query")) {
+        cfg.disable_send_query = boolish(value);
+    } else if (std.mem.eql(u8, key, "ip_report_period")) {
+        cfg.ip_report_period = std.fmt.parseInt(u32, value, 10) catch cfg.ip_report_period;
+    } else if (std.mem.eql(u8, key, "self_update_period")) {
+        cfg.self_update_period = std.fmt.parseInt(u32, value, 10) catch cfg.self_update_period;
+    }
+}
+
+fn boolish(v: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(v, "true") or std.mem.eql(u8, v, "1");
+}
+
+/// NZ_* 环境变量覆盖（键名去掉前缀后小写匹配）
+fn applyEnv(alloc: std.mem.Allocator, cfg: *Config) !void {
+    var map = try compat.environMap(alloc);
+    defer map.deinit();
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        const raw_key = entry.key_ptr.*;
+        if (!std.ascii.startsWithIgnoreCase(raw_key, "NZ_")) continue;
+        const key = try std.ascii.allocLowerString(alloc, raw_key["NZ_".len..]);
+        defer alloc.free(key);
+        const value = entry.value_ptr.*;
+        if (std.mem.eql(u8, key, "server")) {
+            cfg.server = try alloc.dupe(u8, value);
+        } else if (std.mem.eql(u8, key, "client_secret")) {
+            cfg.client_secret = try alloc.dupe(u8, value);
+        } else if (std.mem.eql(u8, key, "uuid")) {
+            cfg.uuid = try alloc.dupe(u8, value);
+        } else if (std.mem.eql(u8, key, "tls")) {
+            cfg.tls = boolish(value);
+        } else if (std.mem.eql(u8, key, "insecure_tls")) {
+            cfg.insecure_tls = boolish(value);
+            if (cfg.insecure_tls) cfg.tls = true;
+        } else if (std.mem.eql(u8, key, "debug")) {
+            cfg.debug = boolish(value);
+        } else if (std.mem.eql(u8, key, "gpu")) {
+            cfg.gpu = boolish(value);
+        } else if (std.mem.eql(u8, key, "temperature")) {
+            cfg.temperature = boolish(value);
+        } else if (std.mem.eql(u8, key, "report_delay")) {
+            cfg.report_delay = std.fmt.parseInt(u32, value, 10) catch cfg.report_delay;
+        } else if (std.mem.eql(u8, key, "disable_command_execute")) {
+            cfg.disable_command_execute = boolish(value);
+        } else if (std.mem.eql(u8, key, "disable_nat")) {
+            cfg.disable_nat = boolish(value);
+        } else if (std.mem.eql(u8, key, "disable_send_query")) {
+            cfg.disable_send_query = boolish(value);
+        } else if (std.mem.eql(u8, key, "use_gitee_to_upgrade")) {
+            cfg.use_gitee_to_upgrade = boolish(value);
+        } else if (std.mem.eql(u8, key, "use_atomgit_to_upgrade")) {
+            cfg.use_atomgit_to_upgrade = boolish(value);
+        } else if (std.mem.eql(u8, key, "self_update_period")) {
+            cfg.self_update_period = std.fmt.parseInt(u32, value, 10) catch cfg.self_update_period;
+        } else if (std.mem.eql(u8, key, "ip_report_period")) {
+            cfg.ip_report_period = std.fmt.parseInt(u32, value, 10) catch cfg.ip_report_period;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON 输出（TaskTypeReportConfig，字段名与 Go AgentConfig 的 json 标签一致）
+
+pub fn toJson(alloc: std.mem.Allocator, cfg: *const Config) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    const w = &out;
+    var first = true;
+    try w.appendSlice(alloc, "{");
+    try appendJsonBool(alloc, w, &first, "debug", cfg.debug);
+    try appendJsonStr(alloc, w, &first, "server", cfg.server);
+    try appendJsonStr(alloc, w, &first, "client_secret", cfg.client_secret);
+    try appendJsonStr(alloc, w, &first, "uuid", cfg.uuid);
+    // 列表字段（omitempty：空时省略）
+    if (cfg.hard_drive_partition_allowlist.len > 0)
+        try appendJsonStrList(alloc, w, &first, "hard_drive_partition_allowlist", cfg.hard_drive_partition_allowlist);
+    if (cfg.nic_allowlist.len > 0)
+        try appendJsonNicMap(alloc, w, &first, "nic_allowlist", cfg.nic_allowlist);
+    if (cfg.dns.len > 0)
+        try appendJsonStrList(alloc, w, &first, "dns", cfg.dns);
+    try appendJsonBool(alloc, w, &first, "gpu", cfg.gpu);
+    try appendJsonBool(alloc, w, &first, "temperature", cfg.temperature);
+    try appendJsonBool(alloc, w, &first, "skip_connection_count", cfg.skip_connection_count);
+    try appendJsonBool(alloc, w, &first, "skip_procs_count", cfg.skip_procs_count);
+    try appendJsonBool(alloc, w, &first, "disable_auto_update", cfg.disable_auto_update);
+    try appendJsonBool(alloc, w, &first, "disable_force_update", cfg.disable_force_update);
+    try appendJsonBool(alloc, w, &first, "disable_command_execute", cfg.disable_command_execute);
+    try appendJsonU32(alloc, w, &first, "report_delay", cfg.report_delay);
+    try appendJsonBool(alloc, w, &first, "tls", cfg.tls);
+    try appendJsonBool(alloc, w, &first, "insecure_tls", cfg.insecure_tls);
+    try appendJsonBool(alloc, w, &first, "use_ipv6_country_code", cfg.use_ipv6_country_code);
+    try appendJsonBool(alloc, w, &first, "use_gitee_to_upgrade", cfg.use_gitee_to_upgrade);
+    try appendJsonBool(alloc, w, &first, "use_atomgit_to_upgrade", cfg.use_atomgit_to_upgrade);
+    try appendJsonBool(alloc, w, &first, "disable_nat", cfg.disable_nat);
+    try appendJsonBool(alloc, w, &first, "disable_send_query", cfg.disable_send_query);
+    try appendJsonU32(alloc, w, &first, "ip_report_period", cfg.ip_report_period);
+    try appendJsonU32(alloc, w, &first, "self_update_period", cfg.self_update_period);
+    if (cfg.custom_ip_api.len > 0)
+        try appendJsonStrList(alloc, w, &first, "custom_ip_api", cfg.custom_ip_api);
+    try w.appendSlice(alloc, "}");
+    return out.toOwnedSlice(alloc);
+}
+
+fn appendJsonKey(alloc: std.mem.Allocator, w: *std.ArrayList(u8), first: *bool, key: []const u8) !void {
+    if (!first.*) try w.append(alloc, ',');
+    first.* = false;
+    try w.append(alloc, '"');
+    try w.appendSlice(alloc, key);
+    try w.appendSlice(alloc, "\":");
+}
+
+fn appendJsonBool(alloc: std.mem.Allocator, w: *std.ArrayList(u8), first: *bool, key: []const u8, v: bool) !void {
+    try appendJsonKey(alloc, w, first, key);
+    try w.appendSlice(alloc, if (v) "true" else "false");
+}
+
+fn appendJsonU32(alloc: std.mem.Allocator, w: *std.ArrayList(u8), first: *bool, key: []const u8, v: u32) !void {
+    try appendJsonKey(alloc, w, first, key);
+    var buf: [16]u8 = undefined;
+    try w.appendSlice(alloc, std.fmt.bufPrint(&buf, "{d}", .{v}) catch "0");
+}
+
+fn appendJsonStr(alloc: std.mem.Allocator, w: *std.ArrayList(u8), first: *bool, key: []const u8, v: []const u8) !void {
+    try appendJsonKey(alloc, w, first, key);
+    try appendJsonEscaped(alloc, w, v);
+}
+
+fn appendJsonEscaped(alloc: std.mem.Allocator, w: *std.ArrayList(u8), v: []const u8) !void {
+    try w.append(alloc, '"');
+    for (v) |c| {
+        switch (c) {
+            '"' => try w.appendSlice(alloc, "\\\""),
+            '\\' => try w.appendSlice(alloc, "\\\\"),
+            '\n' => try w.appendSlice(alloc, "\\n"),
+            '\r' => try w.appendSlice(alloc, "\\r"),
+            '\t' => try w.appendSlice(alloc, "\\t"),
+            else => try w.append(alloc, c),
+        }
+    }
+    try w.append(alloc, '"');
+}
+
+fn appendJsonStrList(alloc: std.mem.Allocator, w: *std.ArrayList(u8), first: *bool, key: []const u8, list: []const []const u8) !void {
+    try appendJsonKey(alloc, w, first, key);
+    try w.append(alloc, '[');
+    for (list, 0..) |item, i| {
+        if (i > 0) try w.append(alloc, ',');
+        try appendJsonEscaped(alloc, w, item);
+    }
+    try w.append(alloc, ']');
+}
+
+fn appendJsonNicMap(alloc: std.mem.Allocator, w: *std.ArrayList(u8), first: *bool, key: []const u8, list: []const NicEntry) !void {
+    try appendJsonKey(alloc, w, first, key);
+    try w.append(alloc, '{');
+    for (list, 0..) |e, i| {
+        if (i > 0) try w.append(alloc, ',');
+        try appendJsonEscaped(alloc, w, e.name);
+        try w.append(alloc, ':');
+        try w.appendSlice(alloc, if (e.allow) "true" else "false");
+    }
+    try w.append(alloc, '}');
+}
+
+// ---------------------------------------------------------------------------
+// JSON 合并（TaskTypeApplyConfig / TaskTypeServerTransferApply：面板推送配置）。
+// 语义与 Go json.Unmarshal 到 AgentConfig 副本一致：只覆盖 payload 中出现的字段。
+
+pub const JsonMirror = struct {
+    debug: ?bool = null,
+    server: ?[]const u8 = null,
+    client_secret: ?[]const u8 = null,
+    uuid: ?[]const u8 = null,
+    hard_drive_partition_allowlist: ?[]const []const u8 = null,
+    nic_allowlist: ?std.json.Value = null,
+    dns: ?[]const []const u8 = null,
+    gpu: ?bool = null,
+    temperature: ?bool = null,
+    skip_connection_count: ?bool = null,
+    skip_procs_count: ?bool = null,
+    disable_auto_update: ?bool = null,
+    disable_force_update: ?bool = null,
+    disable_command_execute: ?bool = null,
+    report_delay: ?u32 = null,
+    tls: ?bool = null,
+    insecure_tls: ?bool = null,
+    use_ipv6_country_code: ?bool = null,
+    use_gitee_to_upgrade: ?bool = null,
+    use_atomgit_to_upgrade: ?bool = null,
+    disable_nat: ?bool = null,
+    disable_send_query: ?bool = null,
+    ip_report_period: ?u32 = null,
+    self_update_period: ?u32 = null,
+    custom_ip_api: ?[]const []const u8 = null,
+};
+
+/// 解析 JSON payload 并合并到 cfg（原地修改）。返回是否至少覆盖了一个字段。
+/// 注意：内存来自 alloc（进程生命周期）；解析失败返回 error。
+pub fn mergeJson(alloc: std.mem.Allocator, cfg: *Config, json_bytes: []const u8) !bool {
+    const parsed = std.json.parseFromSlice(JsonMirror, alloc, json_bytes, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| return err;
+    defer parsed.deinit();
+    const m = parsed.value;
+
+    var touched = false;
+    if (m.debug) |v| {
+        cfg.debug = v;
+        touched = true;
+    }
+    if (m.server) |v| {
+        cfg.server = try alloc.dupe(u8, v);
+        touched = true;
+    }
+    if (m.client_secret) |v| {
+        cfg.client_secret = try alloc.dupe(u8, v);
+        touched = true;
+    }
+    if (m.uuid) |v| {
+        cfg.uuid = try alloc.dupe(u8, v);
+        touched = true;
+    }
+    if (m.hard_drive_partition_allowlist) |list| {
+        cfg.hard_drive_partition_allowlist = try dupeStrList(alloc, list);
+        touched = true;
+    }
+    if (m.nic_allowlist) |val| {
+        cfg.nic_allowlist = try parseNicAllowlist(alloc, val);
+        touched = true;
+    }
+    if (m.dns) |list| {
+        cfg.dns = try dupeStrList(alloc, list);
+        touched = true;
+    }
+    if (m.gpu) |v| {
+        cfg.gpu = v;
+        touched = true;
+    }
+    if (m.temperature) |v| {
+        cfg.temperature = v;
+        touched = true;
+    }
+    if (m.skip_connection_count) |v| {
+        cfg.skip_connection_count = v;
+        touched = true;
+    }
+    if (m.skip_procs_count) |v| {
+        cfg.skip_procs_count = v;
+        touched = true;
+    }
+    if (m.disable_auto_update) |v| {
+        cfg.disable_auto_update = v;
+        touched = true;
+    }
+    if (m.disable_force_update) |v| {
+        cfg.disable_force_update = v;
+        touched = true;
+    }
+    if (m.disable_command_execute) |v| {
+        cfg.disable_command_execute = v;
+        touched = true;
+    }
+    if (m.report_delay) |v| {
+        cfg.report_delay = v;
+        touched = true;
+    }
+    if (m.tls) |v| {
+        cfg.tls = v;
+        touched = true;
+    }
+    if (m.insecure_tls) |v| {
+        cfg.insecure_tls = v;
+        if (v) cfg.tls = true;
+        touched = true;
+    }
+    if (m.use_ipv6_country_code) |v| {
+        cfg.use_ipv6_country_code = v;
+        touched = true;
+    }
+    if (m.use_gitee_to_upgrade) |v| {
+        cfg.use_gitee_to_upgrade = v;
+        touched = true;
+    }
+    if (m.use_atomgit_to_upgrade) |v| {
+        cfg.use_atomgit_to_upgrade = v;
+        touched = true;
+    }
+    if (m.disable_nat) |v| {
+        cfg.disable_nat = v;
+        touched = true;
+    }
+    if (m.disable_send_query) |v| {
+        cfg.disable_send_query = v;
+        touched = true;
+    }
+    if (m.ip_report_period) |v| {
+        cfg.ip_report_period = v;
+        touched = true;
+    }
+    if (m.self_update_period) |v| {
+        cfg.self_update_period = v;
+        touched = true;
+    }
+    if (m.custom_ip_api) |list| {
+        cfg.custom_ip_api = try dupeStrList(alloc, list);
+        touched = true;
+    }
+    return touched;
+}
+
+fn dupeStrList(alloc: std.mem.Allocator, list: []const []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (list) |item| try out.append(alloc, try alloc.dupe(u8, item));
+    return out.toOwnedSlice(alloc);
+}
+
+/// nic_allowlist 兼容两种 JSON 形态：{"eth0": true} 或 ["eth0", "eth1"]（true）
+fn parseNicAllowlist(alloc: std.mem.Allocator, val: std.json.Value) ![]const NicEntry {
+    var out: std.ArrayList(NicEntry) = .empty;
+    errdefer out.deinit(alloc);
+    switch (val) {
+        .object => |obj| {
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const allow = switch (entry.value_ptr.*) {
+                    .bool => |b| b,
+                    .string => |s| boolish(s),
+                    else => false,
+                };
+                try out.append(alloc, .{ .name = try alloc.dupe(u8, entry.key_ptr.*), .allow = allow });
+            }
+        },
+        .array => |arr| {
+            for (arr.items) |item| {
+                switch (item) {
+                    .string => |s| try out.append(alloc, .{ .name = try alloc.dupe(u8, s), .allow = true }),
+                    else => {},
+                }
+            }
+        },
+        else => {},
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+// ---------------------------------------------------------------------------
+// 保存（首次运行生成 UUID / secret 时写回）
+
+pub fn save(alloc: std.mem.Allocator, cfg: *Config) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    const w = &out;
+    try w.appendSlice(alloc, "debug: ");
+    try w.appendSlice(alloc, if (cfg.debug) "true" else "false");
+    try w.appendSlice(alloc, "\nserver: ");
+    try appendQuoted(alloc, w, cfg.server);
+    try w.appendSlice(alloc, "\nclient_secret: ");
+    try appendQuoted(alloc, w, cfg.client_secret);
+    try w.appendSlice(alloc, "\nuuid: ");
+    try appendQuoted(alloc, w, cfg.uuid);
+    if (cfg.hard_drive_partition_allowlist.len > 0) {
+        try w.appendSlice(alloc, "\nhard_drive_partition_allowlist:");
+        for (cfg.hard_drive_partition_allowlist) |item| {
+            try w.appendSlice(alloc, "\n  - ");
+            try appendQuoted(alloc, w, item);
+        }
+    }
+    if (cfg.nic_allowlist.len > 0) {
+        try w.appendSlice(alloc, "\nnic_allowlist:");
+        for (cfg.nic_allowlist) |e| {
+            try w.appendSlice(alloc, "\n  ");
+            try appendQuoted(alloc, w, e.name);
+            try w.appendSlice(alloc, ": ");
+            try w.appendSlice(alloc, if (e.allow) "true" else "false");
+        }
+    }
+    if (cfg.dns.len > 0) {
+        try w.appendSlice(alloc, "\ndns:");
+        for (cfg.dns) |item| {
+            try w.appendSlice(alloc, "\n  - ");
+            try appendQuoted(alloc, w, item);
+        }
+    }
+    if (cfg.custom_ip_api.len > 0) {
+        try w.appendSlice(alloc, "\ncustom_ip_api:");
+        for (cfg.custom_ip_api) |item| {
+            try w.appendSlice(alloc, "\n  - ");
+            try appendQuoted(alloc, w, item);
+        }
+    }
+    try w.appendSlice(alloc, "\ngpu: ");
+    try w.appendSlice(alloc, if (cfg.gpu) "true" else "false");
+    try w.appendSlice(alloc, "\ntemperature: ");
+    try w.appendSlice(alloc, if (cfg.temperature) "true" else "false");
+    try w.appendSlice(alloc, "\nskip_connection_count: ");
+    try w.appendSlice(alloc, if (cfg.skip_connection_count) "true" else "false");
+    try w.appendSlice(alloc, "\nskip_procs_count: ");
+    try w.appendSlice(alloc, if (cfg.skip_procs_count) "true" else "false");
+    try w.appendSlice(alloc, "\ndisable_auto_update: ");
+    try w.appendSlice(alloc, if (cfg.disable_auto_update) "true" else "false");
+    try w.appendSlice(alloc, "\ndisable_force_update: ");
+    try w.appendSlice(alloc, if (cfg.disable_force_update) "true" else "false");
+    try w.appendSlice(alloc, "\ndisable_command_execute: ");
+    try w.appendSlice(alloc, if (cfg.disable_command_execute) "true" else "false");
+    var num_buf: [16]u8 = undefined;
+    try w.appendSlice(alloc, "\nreport_delay: ");
+    try w.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{cfg.report_delay}) catch "3");
+    try w.appendSlice(alloc, "\ntls: ");
+    try w.appendSlice(alloc, if (cfg.tls) "true" else "false");
+    try w.appendSlice(alloc, "\ninsecure_tls: ");
+    try w.appendSlice(alloc, if (cfg.insecure_tls) "true" else "false");
+    try w.appendSlice(alloc, "\nuse_ipv6_country_code: ");
+    try w.appendSlice(alloc, if (cfg.use_ipv6_country_code) "true" else "false");
+    try w.appendSlice(alloc, "\nuse_gitee_to_upgrade: ");
+    try w.appendSlice(alloc, if (cfg.use_gitee_to_upgrade) "true" else "false");
+    try w.appendSlice(alloc, "\nuse_atomgit_to_upgrade: ");
+    try w.appendSlice(alloc, if (cfg.use_atomgit_to_upgrade) "true" else "false");
+    try w.appendSlice(alloc, "\ndisable_nat: ");
+    try w.appendSlice(alloc, if (cfg.disable_nat) "true" else "false");
+    try w.appendSlice(alloc, "\ndisable_send_query: ");
+    try w.appendSlice(alloc, if (cfg.disable_send_query) "true" else "false");
+    try w.appendSlice(alloc, "\nself_update_period: ");
+    try w.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{cfg.self_update_period}) catch "0");
+    try w.appendSlice(alloc, "\nip_report_period: ");
+    try w.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{cfg.ip_report_period}) catch "1800");
+    try w.appendSlice(alloc, "\n");
+
+    const file = std.Io.Dir.createFileAbsolute(compat.io(), cfg.file_path, .{ .truncate = true }) catch return;
+    defer file.close(compat.io());
+    _ = file.writePositionalAll(compat.io(), out.items, 0) catch return;
+}
+
+fn appendQuoted(alloc: std.mem.Allocator, w: *std.ArrayList(u8), s: []const u8) !void {
+    try w.append(alloc, '"');
+    try w.appendSlice(alloc, s);
+    try w.append(alloc, '"');
+}
+
+// ---------------------------------------------------------------------------
+// 工具
+
+fn readFileAlloc(alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
+    const file = std.Io.Dir.openFileAbsolute(compat.io(), path, .{}) catch return null;
+    defer file.close(compat.io());
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var buf: [16384]u8 = undefined;
+    while (true) {
+        const n = file.readPositionalAll(compat.io(), &buf, out.items.len) catch break;
+        if (n == 0) break;
+        out.appendSlice(alloc, buf[0..n]) catch return null;
+    }
+    return out.toOwnedSlice(alloc) catch null;
+}
+
+/// 生成 UUID v4（随机数来自 Io 实例）
+pub fn generateUuid(alloc: std.mem.Allocator) ![]u8 {
+    var raw: [16]u8 = undefined;
+    @import("compat.zig").io().random(&raw);
+    raw[6] = (raw[6] & 0x0f) | 0x40; // version 4
+    raw[8] = (raw[8] & 0x3f) | 0x80; // variant
+    var hex: [32]u8 = undefined;
+    const digits = "0123456789abcdef";
+    for (raw, 0..) |b, i| {
+        hex[i * 2] = digits[b >> 4];
+        hex[i * 2 + 1] = digits[b & 0xf];
+    }
+    return std.fmt.allocPrint(alloc, "{s}-{s}-{s}-{s}-{s}", .{
+        hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32],
+    });
+}
+
+/// 默认配置路径：可执行文件同目录下 config.yml
+pub fn defaultPath(alloc: std.mem.Allocator) ?[]const u8 {
+    const exe = std.process.executablePathAlloc(compat.io(), alloc) catch return null;
+    defer alloc.free(exe);
+    const dir = std.fs.path.dirname(exe) orelse return null;
+    return std.fs.path.join(alloc, &.{ dir, "config.yml" }) catch null;
+}
+
+test "parse yaml config" {
+    // 解析过程中字符串常驻（进程生命周期），用 page_allocator 避免泄漏检查
+    const alloc = std.heap.page_allocator;
+    const yaml =
+        \\server: 1.2.3.4:8008
+        \\client_secret: "abc"
+        \\uuid: 550e8400-e29b-41d4-a716-446655440000
+        \\gpu: true
+        \\report_delay: 2
+        \\hard_drive_partition_allowlist:
+        \\  - /dev/sda1
+        \\  - /dev/sdb1
+        \\
+    ;
+    var cfg = Config{};
+    try parseYamlInto(alloc, &cfg, yaml);
+    try std.testing.expectEqualStrings("1.2.3.4:8008", cfg.server);
+    try std.testing.expectEqualStrings("abc", cfg.client_secret);
+    try std.testing.expect(cfg.gpu);
+    try std.testing.expectEqual(@as(u32, 2), cfg.report_delay);
+    try std.testing.expectEqual(@as(usize, 2), cfg.hard_drive_partition_allowlist.len);
+    try std.testing.expectEqualStrings("/dev/sdb1", cfg.hard_drive_partition_allowlist[1]);
+}
+
+test "generate uuid format" {
+    const alloc = std.testing.allocator;
+    const id = try generateUuid(alloc);
+    defer alloc.free(id);
+    try std.testing.expectEqual(@as(usize, 36), id.len);
+    try std.testing.expect(id[14] == '4');
+}
+
+test "to json and merge json round trip" {
+    const alloc = std.heap.page_allocator;
+    var cfg = Config{
+        .server = "1.2.3.4:8008",
+        .client_secret = "sec\"ret\n",
+        .uuid = "550e8400-e29b-41d4-a716-446655440000",
+        .gpu = true,
+        .report_delay = 2,
+        .dns = &.{"1.1.1.1:53"},
+        .custom_ip_api = &.{"https://api.ip.sb/ip"},
+    };
+    const json = try toJson(alloc, &cfg);
+    defer alloc.free(json);
+
+    var cfg2 = Config{};
+    const touched = try mergeJson(alloc, &cfg2, json);
+    try std.testing.expect(touched);
+    try std.testing.expectEqualStrings("1.2.3.4:8008", cfg2.server);
+    try std.testing.expectEqualStrings("sec\"ret\n", cfg2.client_secret);
+    try std.testing.expect(cfg2.gpu);
+    try std.testing.expectEqual(@as(u32, 2), cfg2.report_delay);
+    try std.testing.expectEqual(@as(usize, 1), cfg2.dns.len);
+    try std.testing.expectEqualStrings("1.1.1.1:53", cfg2.dns[0]);
+    try std.testing.expectEqual(@as(usize, 1), cfg2.custom_ip_api.len);
+}
+
+test "merge json partial override" {
+    const alloc = std.heap.page_allocator;
+    var cfg = Config{ .report_delay = 3, .gpu = false, .server = "a:1" };
+    const payload =
+        \\{"gpu": true, "report_delay": 4, "nic_allowlist": {"eth0": true}, "unknown_field": 1}
+    ;
+    _ = try mergeJson(alloc, &cfg, payload);
+    try std.testing.expect(cfg.gpu);
+    try std.testing.expectEqual(@as(u32, 4), cfg.report_delay);
+    try std.testing.expectEqualStrings("a:1", cfg.server); // 未出现则保持
+    try std.testing.expectEqual(@as(usize, 1), cfg.nic_allowlist.len);
+    try std.testing.expectEqualStrings("eth0", cfg.nic_allowlist[0].name);
+    try std.testing.expect(cfg.nic_allowlist[0].allow);
+}
+
+test "merge json rejects bad types" {
+    const alloc = std.heap.page_allocator;
+    var cfg = Config{};
+    const r = mergeJson(alloc, &cfg, "not-json-at-all");
+    try std.testing.expect(std.meta.isError(r));
+}
+
+test "validate config rules" {
+    var cfg = Config{ .report_delay = 5 };
+    try std.testing.expectError(error.InvalidReportDelay, validate(&cfg));
+    cfg.report_delay = 0;
+    try validate(&cfg);
+    try std.testing.expectEqual(@as(u32, 3), cfg.report_delay);
+    cfg.custom_ip_api = &.{"ftp://example.com"};
+    try std.testing.expectError(error.InvalidCustomIPApi, validate(&cfg));
+    cfg.custom_ip_api = &.{"http://example.com/ip"};
+    try validate(&cfg);
+}

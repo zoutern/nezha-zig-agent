@@ -1,0 +1,11 @@
+.{
+    .name = .nezha_agent_zig,
+    .fingerprint = 0xdca58a19dd9c1797,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.16.0",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
