@@ -62,10 +62,9 @@ pub const Agent = struct {
 
     pub fn run(self: *Agent) !void {
         // 自动更新（对齐 Go run()：启动时检查一次 + 周期检查；更新成功 exit(1)，
-        // 由 systemd/OpenRC 重启进入新版本）。默认关闭（disable_auto_update），
-        // 见 config.zig 注释。
+        // 由 systemd/OpenRC 重启进入新版本）。更新源为本仓库 GitHub Releases。
         if (!self.cfg.disable_auto_update) {
-            const res = update_mod.checkAndApply(self.alloc, &self.cfg, self.agent_version, self.country_code);
+            const res = update_mod.checkAndApply(self.alloc, self.agent_version);
             if (res.exit) std.process.exit(1);
             const s = self.alloc.create(AutoUpdateSession) catch null;
             if (s) |sess| {
@@ -504,7 +503,7 @@ const AutoUpdateSession = struct {
         logger.log("next auto update check in {d} minutes", .{interval_min});
         while (true) {
             compat.sleep(interval_min * 60 * compat.ns_per_s);
-            const res = update_mod.checkAndApply(self.agent.alloc, &self.agent.cfg, self.agent.agent_version, self.agent.country_code);
+            const res = update_mod.checkAndApply(self.agent.alloc, self.agent.agent_version);
             if (res.exit) std.process.exit(1);
         }
     }
@@ -867,7 +866,7 @@ const TaskSession = struct {
                 // 更新成功则进程退出（服务管理器重启后进入新版本），不再回执。
                 if (self.agent.cfg.disable_force_update) return;
                 logger.log("收到强制更新任务", .{});
-                const res = update_mod.checkAndApply(self.agent.alloc, &self.agent.cfg, self.agent.agent_version, self.agent.country_code);
+                const res = update_mod.checkAndApply(self.agent.alloc, self.agent.agent_version);
                 if (res.exit) std.process.exit(1);
                 // 未更新（已是最新/失败）：与 Go 一致回 Successful=false 空数据
             },

@@ -19,9 +19,8 @@ pub const Config = struct {
     temperature: bool = false,
     skip_connection_count: bool = false,
     skip_procs_count: bool = false,
-    /// 与 Go agent 默认值(false, 自动更新开启)不同：zig 版二进制版本号与官方
-    /// 发版独立，自动更新会用官方二进制替换自身，因此默认关闭（显式 opt-in）。
-    disable_auto_update: bool = true,
+    /// 对齐 Go agent：默认开启自动更新（更新源为本仓库 GitHub Releases）。
+    disable_auto_update: bool = false,
     disable_force_update: bool = false,
     disable_command_execute: bool = false,
     report_delay: u32 = 3,

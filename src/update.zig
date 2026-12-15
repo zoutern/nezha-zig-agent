@@ -1,27 +1,24 @@
-//! 自更新（对齐 Go agent doSelfUpdate + go-github-selfupdate 行为）：
-//! 1. 更新源选择：use_gitee_to_upgrade / use_atomgit_to_upgrade 强制指定；
-//!    否则 GeoIP 国家码为 cn 时随机选 Gitee/AtomGit 镜像，其余走 GitHub。
-//! 2. 拉取 latest release（semver），匹配 `nezha-agent_{os}_{arch}.zip` 资产。
-//! 3. 当前版本低于 latest 时下载 → 解压 → 取出 nezha-agent 二进制 →
-//!    原子替换（写临时文件 + rename）自身可执行文件路径。
-//! 4. /tmp 下 stat 文件协调同主机多实例并发更新。
-//! 5. 返回 true 表示进程应退出（exit 1，服务管理器重启后进入新版本）。
+//! 自更新（对齐 Go agent doSelfUpdate 行为，更新源为本仓库 GitHub Releases）：
+//! 1. 更新源固定为 github.com/zoutern/nezha-zig-agent 的 latest release；
+//!    `use_gitee_to_upgrade` / `use_atomgit_to_upgrade` 仅为兼容 Go agent 配置字段保留。
+//! 2. 拉取 latest release（semver），按当前架构匹配 `nezha-agent-zig-linux-{amd64,arm64,armv7}`。
+//! 3. 下载资产后使用同 release 的 SHA256SUMS 校验 sha256，并检查 ELF 魔数。
+//! 4. 当前版本低于 latest 时写临时文件 + chmod 755 + rename 原子替换自身。
+//! 5. /tmp 下 stat 文件协调同主机多实例并发更新。
+//! 6. 返回 exit=true 表示进程应退出（exit 1，服务管理器重启后进入新版本）。
 
 const std = @import("std");
 const compat = @import("compat.zig");
-const config_mod = @import("config.zig");
 const http = @import("http.zig");
 const logger = @import("log.zig");
 
-pub const binary_name = "nezha-agent";
+pub const binary_name = "nezha-agent-zig";
 
 const tmp_dir_name = "/tmp/nezha-agent-zig";
 
-const github_api = "https://api.github.com/repos/nezhahq/agent/releases/latest";
-const gitee_api = "https://gitee.com/api/v5/repos/naibahq/agent/releases/latest";
-const atomgit_api = "https://api.atomgit.com/api/v5/repos/naiba/nezha-agent/releases/latest";
-
-pub const Source = enum { github, gitee, atomgit };
+pub const repo = "zoutern/nezha-zig-agent";
+const github_api = "https://api.github.com/repos/" ++ repo ++ "/releases/latest";
+pub const checksum_asset_name = "SHA256SUMS";
 
 pub const max_download_bytes = 256 * 1024 * 1024;
 
@@ -64,45 +61,6 @@ pub fn parseSemver(s: []const u8) ?Semver {
 }
 
 // ---------------------------------------------------------------------------
-// 更新源
-
-pub fn pickSource(cfg: *const config_mod.Config, country_code: []const u8, rand_bits: u64) Source {
-    if (cfg.use_gitee_to_upgrade) return .gitee;
-    if (cfg.use_atomgit_to_upgrade) return .atomgit;
-    if (std.ascii.eqlIgnoreCase(country_code, "cn")) {
-        return if (rand_bits & 1 == 0) .gitee else .atomgit;
-    }
-    return .github;
-}
-
-pub fn sourceApiUrl(src: Source) []const u8 {
-    return switch (src) {
-        .github => github_api,
-        .gitee => gitee_api,
-        .atomgit => atomgit_api,
-    };
-}
-
-/// AtomGit 的资产下载地址需要重写（对齐 Go update_atomgit.go rewriteAtomGitDownloadURL）：
-/// in:  https://api.atomgit.com/{owner}/{repo}/releases/download/{tag}/{file}
-/// out: https://api.atomgit.com/api/v5/repos/{owner}/{repo}/releases/{tag}/attach_files/{file}/download
-pub fn rewriteAtomGitUrl(alloc: std.mem.Allocator, url: []const u8) ![]const u8 {
-    const marker = "/releases/download/";
-    const idx = std.mem.indexOf(u8, url, marker) orelse return url;
-    if (!std.mem.startsWith(u8, url, "https://api.atomgit.com/")) return url;
-    const prefix = url[0..idx]; // https://api.atomgit.com/{owner}/{repo}
-    // prefix 去掉 "https://api.atomgit.com/" 得 owner/repo
-    const host = "https://api.atomgit.com/";
-    if (!std.mem.startsWith(u8, prefix, host)) return url;
-    const owner_repo = prefix[host.len..];
-    const rest = url[idx + marker.len ..]; // {tag}/{file}
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return url;
-    const tag = rest[0..slash];
-    const file = rest[slash + 1 ..];
-    return std.fmt.allocPrint(alloc, "https://api.atomgit.com/api/v5/repos/{s}/releases/{s}/attach_files/{s}/download", .{ owner_repo, tag, file });
-}
-
-// ---------------------------------------------------------------------------
 // release JSON
 
 pub const ReleaseAsset = struct {
@@ -117,18 +75,20 @@ pub const ReleaseInfo = struct {
     assets: []const ReleaseAsset = &.{},
 };
 
-/// 在 release 资产里找 `nezha-agent_{os}_{arch}.zip`（同 Go 的 suffix 候选逻辑，
-/// 官方发版只出 zip；tar.gz 等其余格式不支持时返回 null）。
-pub fn findAsset(rel: *const ReleaseInfo, goos: []const u8, arch: []const u8) ?*const ReleaseAsset {
-    const seps = [_][]const u8{ "_", "-" };
-    for (seps) |sep| {
-        var suffix_buf: [64]u8 = undefined;
-        const suffix = std.fmt.bufPrint(&suffix_buf, "{s}{s}{s}.zip", .{ goos, sep, arch }) catch continue;
-        for (rel.assets) |*asset| {
-            if (asset.name.len == 0) continue;
-            if (std.mem.indexOf(u8, asset.name, binary_name) == null) continue;
-            if (std.mem.endsWith(u8, asset.name, suffix)) return asset;
-        }
+/// 按架构找本仓库发布的原始二进制资产：`nezha-agent-zig-linux-{arch}`。
+pub fn findAsset(rel: *const ReleaseInfo, arch: []const u8) ?*const ReleaseAsset {
+    var name_buf: [128]u8 = undefined;
+    const wanted = std.fmt.bufPrint(&name_buf, "{s}-linux-{s}", .{ binary_name, arch }) catch return null;
+    for (rel.assets) |*asset| {
+        if (asset.name.len == 0) continue;
+        if (std.mem.eql(u8, asset.name, wanted)) return asset;
+    }
+    return null;
+}
+
+pub fn findAssetByName(rel: *const ReleaseInfo, name: []const u8) ?*const ReleaseAsset {
+    for (rel.assets) |*asset| {
+        if (std.mem.eql(u8, asset.name, name)) return asset;
     }
     return null;
 }
@@ -139,6 +99,44 @@ fn parseReleaseJson(alloc: std.mem.Allocator, body: []const u8) ?std.json.Parsed
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     }) catch null;
+}
+
+// ---------------------------------------------------------------------------
+// SHA256SUMS 校验
+
+/// 从 SHA256SUMS 文本中找到 filename 对应的 sha256（小写 64 位十六进制）。
+/// 行格式：`<sha256>  <filename>`（兼容 `*filename` 二进制标记）。
+pub fn findChecksum(sums: []const u8, filename: []const u8) ?[64]u8 {
+    var lines = std.mem.splitScalar(u8, sums, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        const hash = it.next() orelse continue;
+        var name = it.next() orelse continue;
+        if (name.len > 0 and name[0] == '*') name = name[1..];
+        if (!std.mem.eql(u8, name, filename)) continue;
+        if (hash.len != 64) return null;
+        var out: [64]u8 = undefined;
+        for (hash, 0..) |c, i| {
+            if (!std.ascii.isHex(c)) return null;
+            out[i] = std.ascii.toLower(c);
+        }
+        return out;
+    }
+    return null;
+}
+
+fn sha256Hex(data: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    const digits = "0123456789abcdef";
+    var out: [64]u8 = undefined;
+    for (digest, 0..) |b, i| {
+        out[i * 2] = digits[b >> 4];
+        out[i * 2 + 1] = digits[b & 0xf];
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -157,17 +155,14 @@ pub const CheckResult = struct {
     }
 };
 
-/// 执行一次更新检查（force=true 跳过本地版本与 exe 版本一致性检查，
-/// 对齐 Go doSelfUpdate(useLocalVersion=false)）。
+/// 执行一次更新检查（对齐 Go doSelfUpdate(useLocalVersion=false)）。
 /// 返回 exit=true 时调用方应立即 exit(1)。
 pub fn checkAndApply(
     alloc: std.mem.Allocator,
-    cfg: *const config_mod.Config,
     current_version: []const u8,
-    country_code: []const u8,
 ) CheckResult {
     var res = CheckResult{};
-    checkAndApplyInner(alloc, cfg, current_version, country_code, &res) catch |err| {
+    checkAndApplyInner(alloc, current_version, &res) catch |err| {
         const msg = std.fmt.bufPrint(&res.message, "更新失败: {s}", .{@errorName(err)}) catch "update failed";
         res.message_len = msg.len;
         logger.log("{s}", .{msg});
@@ -177,9 +172,7 @@ pub fn checkAndApply(
 
 fn checkAndApplyInner(
     alloc: std.mem.Allocator,
-    cfg: *const config_mod.Config,
     current_version: []const u8,
-    country_code: []const u8,
     res: *CheckResult,
 ) !void {
     const cur = parseSemver(current_version) orelse {
@@ -192,23 +185,16 @@ fn checkAndApplyInner(
     // stat 文件协调：存在则等待其他实例完成更新；成功创建后必须在返回前删除
     const exe_path = try std.process.executablePathAlloc(compat.io(), alloc);
     const stat = try acquireStatFile(alloc, exe_path);
-    defer std.Io.Dir.deleteFileAbsolute(compat.io(), stat.path) catch {};
+    defer if (stat.path.len > 0) std.Io.Dir.deleteFileAbsolute(compat.io(), stat.path) catch {};
     if (stat.waited) {
         // 等到了其他实例完成更新：退出让服务管理器重启后重新检查
         res.exit = true;
         return;
     }
 
-    const rand_bits = blk: {
-        var b: [8]u8 = undefined;
-        compat.io().random(&b);
-        break :blk std.mem.readInt(u64, &b, .little);
-    };
-    const src = pickSource(cfg, country_code, rand_bits);
-    const api_url = sourceApiUrl(src);
-    logger.log("检查更新: {d}.{d}.{d} (source: {s})", .{ cur.major, cur.minor, cur.patch, @tagName(src) });
+    logger.log("检查更新: {d}.{d}.{d} (source: github {s})", .{ cur.major, cur.minor, cur.patch, repo });
 
-    const resp = try http.getRedirect(alloc, api_url, false, 30_000, 8 * 1024 * 1024, 3);
+    const resp = try http.getRedirect(alloc, github_api, false, 30_000, 8 * 1024 * 1024, 3);
     defer resp.deinit(alloc);
     if (resp.status < 200 or resp.status > 299) {
         logger.log("更新失败: release api status {d}", .{resp.status});
@@ -229,75 +215,54 @@ fn checkAndApplyInner(
         return;
     }
 
-    const goarch = currentGoArch();
-    const asset = findAsset(&rel.value, "linux", goarch) orelse {
-        logger.log("更新失败: release {s} 无 linux/{s} 资产", .{ rel.value.tag_name, goarch });
+    const arch = currentGoArch();
+    const asset = findAsset(&rel.value, arch) orelse {
+        logger.log("更新失败: release {s} 无 linux/{s} 资产", .{ rel.value.tag_name, arch });
         return;
     };
+    const sums_asset = findAssetByName(&rel.value, checksum_asset_name) orelse {
+        logger.log("更新失败: release {s} 缺少 {s} 资产", .{ rel.value.tag_name, checksum_asset_name });
+        return;
+    };
+    logger.log("下载更新: {s}", .{asset.browser_download_url});
 
-    var asset_url = asset.browser_download_url;
-    if (src == .atomgit) {
-        asset_url = try rewriteAtomGitUrl(alloc, asset_url);
-    }
-    logger.log("下载更新: {s}", .{asset_url});
-
-    // 下载（GitHub/Gitee 资产会 302 跳转到 CDN，跟随重定向；对齐 Go 下载客户端行为）
-    const bin_resp = try http.getRedirect(alloc, asset_url, false, 120_000, max_download_bytes, 5);
+    // 下载原始二进制（GitHub 资产会 302 跳转到 CDN，跟随重定向）
+    const bin_resp = try http.getRedirect(alloc, asset.browser_download_url, false, 120_000, max_download_bytes, 5);
     defer bin_resp.deinit(alloc);
     if (bin_resp.status < 200 or bin_resp.status > 299) {
         logger.log("更新失败: 资产下载 status {d}", .{bin_resp.status});
         return;
     }
     if (bin_resp.body.len < 1024) return error.AssetTooSmall;
+    if (bin_resp.body.len < 4 or !std.mem.eql(u8, bin_resp.body[0..4], "\x7fELF")) return error.NotElfBinary;
 
-    // 写临时 zip → 解压 → 找到二进制 → 替换自身
+    // 下载 SHA256SUMS 并校验资产
+    const sums_resp = try http.getRedirect(alloc, sums_asset.browser_download_url, false, 30_000, 1024 * 1024, 3);
+    defer sums_resp.deinit(alloc);
+    if (sums_resp.status < 200 or sums_resp.status > 299) {
+        logger.log("更新失败: {s} 下载 status {d}", .{ checksum_asset_name, sums_resp.status });
+        return;
+    }
+    const expected = findChecksum(sums_resp.body, asset.name) orelse return error.ChecksumNotFound;
+    const actual = sha256Hex(bin_resp.body);
+    if (!std.mem.eql(u8, &actual, &expected)) {
+        logger.log("更新失败: sha256 校验不匹配", .{});
+        return error.ChecksumMismatch;
+    }
+
+    // 原子替换自身：<exe_dir>/.nezha-agent-zig.new -> rename 覆盖 exe 路径
     const io = compat.io();
-    std.Io.Dir.createDirAbsolute(io, tmp_dir_name, std.Io.File.Permissions.fromMode(0o755)) catch {};
-    const zip_path = try std.fmt.allocPrint(alloc, "{s}/update.zip", .{tmp_dir_name});
-    {
-        const f = try std.Io.Dir.createFileAbsolute(io, zip_path, .{ .truncate = true });
-        defer f.close(io);
-        f.writePositionalAll(io, bin_resp.body, 0) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return error.WriteFailed;
-        };
-    }
-    defer {
-        std.Io.Dir.cwd().deleteTree(io, tmp_dir_name) catch {};
-    }
-
-    const extract_sub = try std.fmt.allocPrint(alloc, "{s}/extract", .{tmp_dir_name});
-    std.Io.Dir.createDirAbsolute(io, extract_sub, std.Io.File.Permissions.fromMode(0o755)) catch {};
-    {
-        const zip_file = try std.Io.Dir.openFileAbsolute(io, zip_path, .{});
-        defer zip_file.close(io);
-        var zip_buf: [64 * 1024]u8 = undefined;
-        var fr = zip_file.reader(io, &zip_buf);
-        var dest_dir = try std.Io.Dir.openDirAbsolute(io, extract_sub, .{});
-        defer dest_dir.close(io);
-        try std.zip.extract(dest_dir, &fr, .{});
-    }
-
-    // 在解压目录中找 nezha-agent（对齐 Go BinaryName）
-    const extracted_bin = try findExtractedBinary(alloc, extract_sub);
-
-    // 替换自身：<exe_dir>/.nezha-agent-zig.new -> rename 覆盖 exe 路径
     const exe_dir = std.fs.path.dirname(exe_path) orelse return error.NoExeDir;
     const new_path = try std.fmt.allocPrint(alloc, "{s}/.nezha-agent-zig.new", .{exe_dir});
     {
-        const src_f = try std.Io.Dir.openFileAbsolute(io, extracted_bin, .{});
-        defer src_f.close(io);
         const dst_f = try std.Io.Dir.createFileAbsolute(io, new_path, .{ .truncate = true });
         defer dst_f.close(io);
-        var buf: [64 * 1024]u8 = undefined;
-        var off: u64 = 0;
-        while (true) {
-            const n = src_f.readPositionalAll(io, &buf, off) catch break;
-            if (n == 0) break;
-            dst_f.writePositionalAll(io, buf[0..n], off) catch return error.WriteFailed;
-            off += n;
-        }
+        dst_f.writePositionalAll(io, bin_resp.body, 0) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return error.WriteFailed;
+        };
         try dst_f.setPermissions(io, std.Io.File.Permissions.fromMode(0o755));
+        dst_f.sync(io) catch {};
     }
     try std.Io.Dir.renameAbsolute(new_path, exe_path, io);
 
@@ -307,30 +272,12 @@ fn checkAndApplyInner(
     logger.log("{s}", .{msg});
 }
 
-fn findExtractedBinary(alloc: std.mem.Allocator, extract_sub: []const u8) ![]const u8 {
-    const io = compat.io();
-    var dir = try std.Io.Dir.openDirAbsolute(io, extract_sub, .{ .iterate = true });
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        switch (entry.kind) {
-            .file, .sym_link => {
-                if (std.mem.eql(u8, entry.name, binary_name)) {
-                    return std.fmt.allocPrint(alloc, "{s}/{s}", .{ extract_sub, entry.name });
-                }
-            },
-            else => {},
-        }
-    }
-    return error.BinaryNotFound;
-}
-
 fn currentGoArch() []const u8 {
     const machine = std.posix.uname().machine;
     const arch = std.mem.sliceTo(&machine, 0);
     if (std.mem.eql(u8, arch, "x86_64")) return "amd64";
     if (std.mem.eql(u8, arch, "aarch64")) return "arm64";
-    if (std.mem.startsWith(u8, arch, "armv7") or std.mem.startsWith(u8, arch, "armv6")) return "arm";
+    if (std.mem.startsWith(u8, arch, "armv7") or std.mem.startsWith(u8, arch, "armv6")) return "armv7";
     if (std.mem.eql(u8, arch, "i686") or std.mem.eql(u8, arch, "i386")) return "386";
     if (std.mem.eql(u8, arch, "riscv64")) return "riscv64";
     if (std.mem.eql(u8, arch, "loongarch64")) return "loong64";
@@ -408,103 +355,41 @@ test "parse semver variants" {
     try testing.expect(!parseSemver("v2.3.5").?.less(parseSemver("v0.99.9").?));
 }
 
-test "find asset by os/arch suffix" {
+test "find asset by arch" {
     var assets = [_]ReleaseAsset{
-        .{ .name = "checksums.txt", .browser_download_url = "https://x/c" },
-        .{ .name = "nezha-agent_linux_amd64.zip", .browser_download_url = "https://x/amd64" },
-        .{ .name = "nezha-agent_linux_arm64.zip", .browser_download_url = "https://x/arm64" },
+        .{ .name = "SHA256SUMS", .browser_download_url = "https://x/sums" },
+        .{ .name = "nezha-agent-zig-linux-amd64", .browser_download_url = "https://x/amd64" },
+        .{ .name = "nezha-agent-zig-linux-arm64", .browser_download_url = "https://x/arm64" },
+        .{ .name = "nezha-agent-zig-linux-armv7", .browser_download_url = "https://x/armv7" },
     };
-    var rel = ReleaseInfo{ .tag_name = "v2.3.5", .assets = &assets };
-    const a = findAsset(&rel, "linux", "amd64").?;
-    try testing.expectEqualStrings("nezha-agent_linux_amd64.zip", a.name);
-    const b = findAsset(&rel, "linux", "arm64").?;
+    var rel = ReleaseInfo{ .tag_name = "v0.2.0", .assets = &assets };
+    const a = findAsset(&rel, "amd64").?;
+    try testing.expectEqualStrings("nezha-agent-zig-linux-amd64", a.name);
+    const b = findAsset(&rel, "arm64").?;
     try testing.expectEqualStrings("https://x/arm64", b.browser_download_url);
-    try testing.expect(findAsset(&rel, "linux", "mips") == null);
+    const c = findAsset(&rel, "armv7").?;
+    try testing.expectEqualStrings("https://x/armv7", c.browser_download_url);
+    try testing.expect(findAsset(&rel, "mips") == null);
+    try testing.expect(findAssetByName(&rel, "SHA256SUMS") != null);
+    try testing.expect(findAssetByName(&rel, "missing") == null);
 }
 
-test "pick source priority" {
-    var cfg = config_mod.Config{};
-    try testing.expectEqual(Source.github, pickSource(&cfg, "", 0));
-    try testing.expectEqual(Source.github, pickSource(&cfg, "us", 1));
-    try testing.expectEqual(Source.gitee, pickSource(&cfg, "cn", 0));
-    try testing.expectEqual(Source.atomgit, pickSource(&cfg, "cn", 1));
-    cfg.use_gitee_to_upgrade = true;
-    try testing.expectEqual(Source.gitee, pickSource(&cfg, "us", 0));
-    cfg.use_gitee_to_upgrade = false;
-    cfg.use_atomgit_to_upgrade = true;
-    try testing.expectEqual(Source.atomgit, pickSource(&cfg, "us", 0));
+test "find checksum entry" {
+    const sums =
+        \\# comment
+        \\0c38b47a58c661fa6a88d2d49550d2e8ebf329119acc92771aac52399664fa68  nezha-agent-zig-linux-amd64
+        \\AFA6CD94817BF0BB732910891A35F942DFD470F2D7BADD0CB24A32CBCA454B41 *nezha-agent-zig-linux-arm64
+        \\
+    ;
+    const amd64 = findChecksum(sums, "nezha-agent-zig-linux-amd64").?;
+    try testing.expectEqualStrings("0c38b47a58c661fa6a88d2d49550d2e8ebf329119acc92771aac52399664fa68", &amd64);
+    const arm64 = findChecksum(sums, "nezha-agent-zig-linux-arm64").?;
+    try testing.expectEqualStrings("afa6cd94817bf0bb732910891a35f942dfd470f2d7badd0cb24a32cbca454b41", &arm64);
+    try testing.expect(findChecksum(sums, "nezha-agent-zig-linux-armv7") == null);
+    try testing.expect(findChecksum("badhash  nezha-agent-zig-linux-amd64", "nezha-agent-zig-linux-amd64") == null);
 }
 
-test "rewrite atomgit download url" {
-    const alloc = testing.allocator;
-    const in = "https://api.atomgit.com/naiba/nezha-agent/releases/download/v2.3.5/nezha-agent_linux_amd64.zip";
-    const out = try rewriteAtomGitUrl(alloc, in);
-    defer alloc.free(@constCast(out));
-    try testing.expectEqualStrings(
-        "https://api.atomgit.com/api/v5/repos/naiba/nezha-agent/releases/v2.3.5/attach_files/nezha-agent_linux_amd64.zip/download",
-        out,
-    );
-    // 非 atomgit 地址原样返回（返回的是入参切片，不分配，无需释放）
-    const github_url = "https://github.com/nezhahq/agent/releases/download/v2.3.5/x.zip";
-    const unchanged = try rewriteAtomGitUrl(alloc, github_url);
-    try testing.expectEqualStrings(github_url, unchanged);
-}
-
-// 手动端到端验证（需真实发版 zip）：
-//   curl -sL -o /tmp/zig-e2e/update.zip https://github.com/nezhahq/agent/releases/download/v2.3.5/nezha-agent_linux_amd64.zip
-//   zig test src/update.zig
-test "e2e extract real release zip (file-gated)" {
-    compat.initForTests();
-    const alloc = std.heap.page_allocator;
-    const io = compat.io();
-    const work = "/tmp/zig-e2e";
-    // 仅当真实发版 zip 存在时执行，否则跳过
-    _ = std.Io.Dir.accessAbsolute(io, work ++ "/update.zip", .{}) catch return error.SkipZigTest;
-    std.Io.Dir.cwd().deleteTree(io, work ++ "/extract") catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, work ++ "/extract") catch {};
-    std.Io.Dir.createDirAbsolute(io, work ++ "/extract", std.Io.File.Permissions.fromMode(0o755)) catch {};
-
-    const zip_file = try std.Io.Dir.openFileAbsolute(io, work ++ "/update.zip", .{});
-    defer zip_file.close(io);
-    var zip_buf: [64 * 1024]u8 = undefined;
-    var fr = zip_file.reader(io, &zip_buf);
-    var dest_dir = try std.Io.Dir.openDirAbsolute(io, work ++ "/extract", .{ .iterate = true });
-    defer dest_dir.close(io);
-    try std.zip.extract(dest_dir, &fr, .{});
-
-    const bin = try findExtractedBinary(alloc, work ++ "/extract");
-    defer alloc.free(@constCast(bin));
-    const f = try std.Io.Dir.openFileAbsolute(io, bin, .{});
-    defer f.close(io);
-    const size = try f.length(io);
-    try testing.expect(size > 1024 * 1024); // 真实 nezha-agent 约 7MB
-
-    // 验证替换自身的关键步骤：写 .new → chmod 755 → rename 覆盖已有文件
-    const target = work ++ "/fake-exe";
-    const new_path = work ++ "/.fake-exe.new";
-    {
-        const dst = try std.Io.Dir.createFileAbsolute(io, target, .{ .truncate = true });
-        defer dst.close(io);
-        dst.writePositionalAll(io, "old", 0) catch {};
-    }
-    {
-        const src_f = try std.Io.Dir.openFileAbsolute(io, bin, .{});
-        defer src_f.close(io);
-        const dst_f = try std.Io.Dir.createFileAbsolute(io, new_path, .{ .truncate = true });
-        defer dst_f.close(io);
-        var buf: [64 * 1024]u8 = undefined;
-        var off: u64 = 0;
-        while (true) {
-            const n = src_f.readPositionalAll(io, &buf, off) catch break;
-            if (n == 0) break;
-            dst_f.writePositionalAll(io, buf[0..n], off) catch return error.WriteFailed;
-            off += n;
-        }
-        try dst_f.setPermissions(io, std.Io.File.Permissions.fromMode(0o755));
-    }
-    try std.Io.Dir.renameAbsolute(new_path, target, io);
-    const replaced = try std.Io.Dir.openFileAbsolute(io, target, .{});
-    defer replaced.close(io);
-    const st = try replaced.stat(io);
-    try testing.expect(st.size == size);
+test "sha256 hex format" {
+    const hex = sha256Hex("abc");
+    try testing.expectEqualStrings("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", &hex);
 }
