@@ -44,6 +44,8 @@ fn printUsage(fd: std.posix.fd_t) void {
 
 pub fn main(init: std.process.Init) !void {
     compat.initStartup(init.minimal.args, init.minimal.environ);
+    // 非特权容器里 cwd 往往就是 agent 目录，崩溃产生的 core 文件会把小磁盘撑爆
+    std.posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 }) catch {};
     const alloc = init.gpa;
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
 

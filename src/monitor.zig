@@ -225,6 +225,8 @@ pub fn collectHost(alloc: std.mem.Allocator, agent_version: []const u8, want_gpu
 
     if (want_gpu) {
         const gpu_info = sensors.collectGpu(alloc);
+        // 这里只保留型号列表；利用率/显存切片由 State 上报使用，丢弃前释放
+        if (gpu_info.stats.len > 0) alloc.free(gpu_info.stats);
         info.gpu = gpu_info.models;
     }
 
@@ -232,12 +234,15 @@ pub fn collectHost(alloc: std.mem.Allocator, agent_version: []const u8, want_gpu
 }
 
 pub fn freeHost(alloc: std.mem.Allocator, info: *HostInfo) void {
+    // 必须先释放各元素，再释放切片数组（反过来会在释放后读取切片内容）
     alloc.free(info.platform);
     alloc.free(info.platform_version);
     alloc.free(info.arch);
     for (info.cpu) |c| alloc.free(c);
     if (info.cpu.len > 0) alloc.free(info.cpu);
     if (info.virtualization.len > 0) alloc.free(info.virtualization);
+    for (info.gpu) |g| alloc.free(g);
+    if (info.gpu.len > 0) alloc.free(info.gpu);
     info.* = .{};
 }
 
@@ -592,6 +597,25 @@ pub const Collector = struct {
 };
 
 const testing = std.testing;
+
+test "freeHost releases elements before slice arrays" {
+    const alloc = std.testing.allocator;
+    var info = HostInfo{};
+    info.platform = try alloc.dupe(u8, "linux");
+    info.platform_version = try alloc.dupe(u8, "12");
+    info.arch = try alloc.dupe(u8, "amd64");
+    info.virtualization = try alloc.dupe(u8, "docker");
+    const cpu = try alloc.alloc([]const u8, 2);
+    cpu[0] = try alloc.dupe(u8, "cpu a");
+    cpu[1] = try alloc.dupe(u8, "cpu b");
+    info.cpu = cpu;
+    const gpu = try alloc.alloc([]const u8, 1);
+    gpu[0] = try alloc.dupe(u8, "gpu model");
+    info.gpu = gpu;
+    freeHost(alloc, &info);
+    try std.testing.expectEqual(@as(usize, 0), info.cpu.len);
+    try std.testing.expectEqual(@as(usize, 0), info.gpu.len);
+}
 
 test "parseU64Field" {
     const line = "MemTotal:       16384256 kB";

@@ -706,15 +706,8 @@ const HostReportSession = struct {
     }
 
     fn reportOnce(self: *HostReportSession) !void {
-        const host = try monitor.collectHost(self.agent.alloc, self.agent.agent_version, self.agent.cfg.gpu, self.agent.cfg.hard_drive_partition_allowlist);
-        defer self.agent.alloc.free(host.platform);
-        defer self.agent.alloc.free(host.platform_version);
-        defer self.agent.alloc.free(host.arch);
-        defer for (host.cpu) |c| self.agent.alloc.free(c);
-        defer if (host.cpu.len > 0) self.agent.alloc.free(host.cpu);
-        defer if (host.virtualization.len > 0) self.agent.alloc.free(host.virtualization);
-        defer for (host.gpu) |g| self.agent.alloc.free(g);
-        defer if (host.gpu.len > 0) self.agent.alloc.free(host.gpu);
+        var host = try monitor.collectHost(self.agent.alloc, self.agent.agent_version, self.agent.cfg.gpu, self.agent.cfg.hard_drive_partition_allowlist);
+        defer monitor.freeHost(self.agent.alloc, &host);
 
         const proto_host = proto.Host{
             .platform = host.platform,
