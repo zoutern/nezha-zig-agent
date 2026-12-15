@@ -2,6 +2,7 @@
 //! socket 等 syscall 直接走 std.os.linux，这里统一收口供全项目使用。
 
 const std = @import("std");
+const dns = @import("dns.zig");
 
 var process_io: std.Io.Threaded = .init_single_threaded;
 var io_current: std.Io = std.Options.debug_io;
@@ -175,66 +176,92 @@ pub const TcpStream = struct {
     fd: std.posix.fd_t,
 };
 
-/// 建立 TCP 连接：先试 IP 字面量，否则走 DNS（/etc/hosts + resolv.conf）。
-pub fn tcpConnect(host: []const u8, port: u16) !TcpStream {
-    if (std.Io.net.IpAddress.parse(host, port)) |ip| {
-        return tcpConnectIp(ip);
-    } else |_| {}
-    return tcpConnectDns(host, port);
+/// /etc/hosts 精确匹配（忽略大小写）。返回是否命中。
+fn lookupHosts(host: []const u8, port: u16, out: *dns.AddressList) bool {
+    var buf: [16 * 1024]u8 = undefined;
+    const data = readFileNoSeek("/etc/hosts", &buf) orelse return false;
+    var found = false;
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        const ip_text = it.next() orelse continue;
+        var matched = false;
+        while (it.next()) |name| {
+            if (name.len > 0 and name[0] == '#') break;
+            if (std.ascii.eqlIgnoreCase(name, host)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) continue;
+        if (std.Io.net.IpAddress.parse(ip_text, port)) |ip| {
+            out.append(ip);
+            found = true;
+        } else |_| {}
+    }
+    return found;
 }
 
-fn tcpConnectDns(host: []const u8, port: u16) !TcpStream {
-    const hostname = std.Io.net.HostName.init(host) catch return error.UnknownHostName;
+/// 系统解析器（/etc/resolv.conf 或 nsswitch 配置），仅在未配置自定义 DNS 时使用。
+fn lookupSystem(host: []const u8, port: u16, out: *dns.AddressList) bool {
+    const hostname = std.Io.net.HostName.init(host) catch return false;
     var results: [16]std.Io.net.HostName.LookupResult = undefined;
     var q: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&results);
-    std.Io.net.HostName.lookup(hostname, io(), &q, .{ .port = port }) catch return error.UnknownHostName;
-
-    var last_err: anyerror = error.UnknownHostName;
+    std.Io.net.HostName.lookup(hostname, io(), &q, .{ .port = port }) catch return false;
     while (true) {
         const r = q.getOne(io()) catch break; // error.Closed => 解析结束
         switch (r) {
             .canonical_name => {},
-            .address => |ip| {
-                return tcpConnectIp(ip) catch |e| {
-                    last_err = e;
-                    continue;
-                };
-            },
+            .address => |ip| out.append(ip),
         }
+    }
+    return out.len > 0;
+}
+
+/// 域名解析顺序：/etc/hosts -> config.dns（若配置）-> 系统解析器。
+fn resolveAll(host: []const u8, port: u16) !dns.AddressList {
+    var out = dns.AddressList{};
+    if (lookupHosts(host, port, &out)) return out;
+    if (dns.hasServers()) return dns.resolve(host, port);
+    if (!lookupSystem(host, port, &out)) return error.UnknownHostName;
+    return out;
+}
+
+/// 建立 TCP 连接：IP 字面量直连，域名解析后依次尝试所有地址。
+pub fn tcpConnect(host: []const u8, port: u16) !TcpStream {
+    if (std.Io.net.IpAddress.parse(host, port)) |ip| {
+        return tcpConnectIp(ip);
+    } else |_| {}
+    const addrs = try resolveAll(host, port);
+    var last_err: anyerror = error.UnknownHostName;
+    for (addrs.slice()) |ip| {
+        return tcpConnectIp(ip) catch |e| {
+            last_err = e;
+            continue;
+        };
     }
     return last_err;
 }
 
-pub fn tcpConnectIp(ip: std.Io.net.IpAddress) !TcpStream {
-    const fd = blk: {
-        switch (ip) {
-            .ip4 => {
-                const rc = std.os.linux.socket(std.posix.AF.INET, std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC, 0);
-                break :blk switch (std.posix.errno(rc)) {
-                    .SUCCESS => @as(std.posix.fd_t, @intCast(rc)),
-                    else => |e| return std.posix.unexpectedErrno(e),
-                };
-            },
-            .ip6 => {
-                const rc = std.os.linux.socket(std.posix.AF.INET6, std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC, 0);
-                break :blk switch (std.posix.errno(rc)) {
-                    .SUCCESS => @as(std.posix.fd_t, @intCast(rc)),
-                    else => |e| return std.posix.unexpectedErrno(e),
-                };
-            },
-        }
+fn socketForIp(ip: std.Io.net.IpAddress, extra_flags: u32) !std.posix.fd_t {
+    const domain: u32 = switch (ip) {
+        .ip4 => std.posix.AF.INET,
+        .ip6 => std.posix.AF.INET6,
     };
-    errdefer close(fd);
+    const rc = std.os.linux.socket(domain, std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC | extra_flags, 0);
+    return switch (std.posix.errno(rc)) {
+        .SUCCESS => @as(std.posix.fd_t, @intCast(rc)),
+        else => |e| mapNetErrno(e),
+    };
+}
 
-    // TCP_NODELAY
-    const one: c_int = 1;
-    _ = std.os.linux.setsockopt(@intCast(fd), std.os.linux.IPPROTO.TCP, std.os.linux.TCP.NODELAY, @ptrCast(&one), @sizeOf(c_int));
-
+fn fillSockaddr(ip: std.Io.net.IpAddress, addr_buf: *[28]u8) std.posix.socklen_t {
     var addr_len: std.posix.socklen_t = 0;
-    var addr_buf: [28]u8 = undefined; // sockaddr_in6 大小
     switch (ip) {
         .ip4 => |v4| {
-            const sa: *std.posix.sockaddr.in = @ptrCast(@alignCast(&addr_buf));
+            const sa: *std.posix.sockaddr.in = @ptrCast(@alignCast(addr_buf));
             sa.* = .{
                 .family = std.posix.AF.INET,
                 .port = std.mem.nativeToBig(u16, v4.port),
@@ -244,7 +271,7 @@ pub fn tcpConnectIp(ip: std.Io.net.IpAddress) !TcpStream {
             addr_len = @sizeOf(std.posix.sockaddr.in);
         },
         .ip6 => |v6| {
-            const sa: *std.posix.sockaddr.in6 = @ptrCast(@alignCast(&addr_buf));
+            const sa: *std.posix.sockaddr.in6 = @ptrCast(@alignCast(addr_buf));
             sa.* = .{
                 .family = std.posix.AF.INET6,
                 .port = std.mem.nativeToBig(u16, v6.port),
@@ -255,46 +282,109 @@ pub fn tcpConnectIp(ip: std.Io.net.IpAddress) !TcpStream {
             addr_len = @sizeOf(std.posix.sockaddr.in6);
         },
     }
+    return addr_len;
+}
+
+fn setNoDelay(fd: std.posix.fd_t) void {
+    const one: c_int = 1;
+    _ = std.os.linux.setsockopt(@intCast(fd), std.os.linux.IPPROTO.TCP, std.os.linux.TCP.NODELAY, @ptrCast(&one), @sizeOf(c_int));
+}
+
+pub fn tcpConnectIp(ip: std.Io.net.IpAddress) !TcpStream {
+    const fd = try socketForIp(ip, 0);
+    errdefer close(fd);
+    setNoDelay(fd);
+
+    var addr_buf: [28]u8 align(@alignOf(std.posix.sockaddr.in6)) = undefined; // sockaddr_in6 大小
+    const addr_len = fillSockaddr(ip, &addr_buf);
     const rc = std.os.linux.connect(@intCast(fd), @ptrCast(&addr_buf), addr_len);
     switch (std.posix.errno(rc)) {
         .SUCCESS => {},
-        else => |e| return std.posix.unexpectedErrno(e),
+        else => |e| return mapNetErrno(e),
     }
-    return .{ .fd = @intCast(fd) };
+    return .{ .fd = fd };
 }
 
-/// 解析主机名为 IPv4 地址（ICMP ping 用）。支持字面量与 DNS。
-pub fn resolveHostV4(host: []const u8) ?[4]u8 {
-    if (std.Io.net.IpAddress.parse(host, 0)) |ip| {
-        return switch (ip) {
-            .ip4 => |v4| v4.bytes,
-            .ip6 => null,
-        };
-    } else |_| {}
-    const hostname = std.Io.net.HostName.init(host) catch return null;
-    var results: [8]std.Io.net.HostName.LookupResult = undefined;
-    var q: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&results);
-    std.Io.net.HostName.lookup(hostname, io(), &q, .{ .port = 0 }) catch return null;
-    while (true) {
-        const r = q.getOne(io()) catch break;
-        switch (r) {
-            .canonical_name => {},
-            .address => |ip| {
-                switch (ip) {
-                    .ip4 => |v4| return v4.bytes,
-                    .ip6 => continue,
-                }
-            },
-        }
+/// 带超时的 TCP 连接（非阻塞 connect + poll），用于 ping 任务。
+pub fn tcpConnectIpTimeout(ip: std.Io.net.IpAddress, timeout_ms: u32) !TcpStream {
+    const fd = try socketForIp(ip, std.posix.SOCK.NONBLOCK);
+    errdefer close(fd);
+    setNoDelay(fd);
+
+    var addr_buf: [28]u8 align(@alignOf(std.posix.sockaddr.in6)) = undefined;
+    const addr_len = fillSockaddr(ip, &addr_buf);
+    const rc = std.os.linux.connect(@intCast(fd), @ptrCast(&addr_buf), addr_len);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        .INPROGRESS, .AGAIN => {
+            var pfd = [_]std.os.linux.pollfd{.{ .fd = @intCast(fd), .events = std.os.linux.POLL.OUT, .revents = 0 }};
+            const pn = std.os.linux.poll(&pfd, 1, @intCast(timeout_ms));
+            switch (std.posix.errno(pn)) {
+                .SUCCESS => {},
+                .INTR => return error.ConnectionTimedOut,
+                else => |e| return mapNetErrno(e),
+            }
+            if (pn == 0) return error.ConnectionTimedOut;
+
+            var so_err: i32 = 0;
+            var so_len: std.posix.socklen_t = @sizeOf(i32);
+            const grc = std.os.linux.getsockopt(@intCast(fd), std.os.linux.SOL.SOCKET, std.os.linux.SO.ERROR, @ptrCast(&so_err), &so_len);
+            if (std.posix.errno(grc) != .SUCCESS) return error.ConnectionFailed;
+            if (so_err != 0) return mapNetErrno(@enumFromInt(so_err));
+        },
+        else => |e| return mapNetErrno(e),
     }
-    return null;
+
+    // 恢复阻塞模式（后续读线程按阻塞语义使用该 fd）
+    const fl = std.os.linux.fcntl(@intCast(fd), std.os.linux.F.GETFL, 0);
+    if (std.posix.errno(fl) == .SUCCESS) {
+        const nonblock_bit = @as(usize, 1) << @bitOffsetOf(std.os.linux.O, "NONBLOCK");
+        _ = std.os.linux.fcntl(@intCast(fd), std.os.linux.F.SETFL, fl & ~nonblock_bit);
+    }
+    return .{ .fd = fd };
+}
+
+/// 解析主机名为 IP（ICMP ping 用）。支持字面量、hosts、自定义 DNS 与系统解析器。
+pub fn resolveHost(host: []const u8) ?std.Io.net.IpAddress {
+    if (std.Io.net.IpAddress.parse(host, 0)) |ip| {
+        return ip;
+    } else |_| {}
+    const addrs = resolveAll(host, 0) catch return null;
+    return addrs.first();
+}
+
+/// 兼容入口：仅返回 IPv4。
+pub fn resolveHostV4(host: []const u8) ?[4]u8 {
+    const ip = resolveHost(host) orelse return null;
+    return switch (ip) {
+        .ip4 => |v4| v4.bytes,
+        .ip6 => null,
+    };
+}
+
+pub const HostPort = struct { host: []const u8, port: u16 };
+
+/// 解析 "host:port" / "[v6]:port"（对齐 Go net.SplitHostPort 的常用行为）。
+pub fn splitHostPort(s: []const u8) ?HostPort {
+    if (s.len == 0) return null;
+    if (s[0] == '[') {
+        const close_bracket = std.mem.findScalar(u8, s, ']') orelse return null;
+        if (close_bracket + 1 >= s.len or s[close_bracket + 1] != ':') return null;
+        const port = std.fmt.parseInt(u16, s[close_bracket + 2 ..], 10) catch return null;
+        if (close_bracket == 1) return null;
+        return .{ .host = s[1..close_bracket], .port = port };
+    }
+    const colon = std.mem.lastIndexOfScalar(u8, s, ':') orelse return null;
+    if (std.mem.findScalar(u8, s[0..colon], ':') != null) return null; // 裸 IPv6 必须加 []
+    if (colon == 0 or colon + 1 >= s.len) return null;
+    const port = std.fmt.parseInt(u16, s[colon + 1 ..], 10) catch return null;
+    return .{ .host = s[0..colon], .port = port };
 }
 
 /// 解析 "host:port" 并建立 TCP 连接（NAT/FM 目标地址）。
 pub fn tcpConnectSplit(host_port: []const u8) !TcpStream {
-    const colon = std.mem.lastIndexOfScalar(u8, host_port, ':') orelse return error.InvalidAddress;
-    const port = std.fmt.parseInt(u16, host_port[colon + 1 ..], 10) catch return error.InvalidAddress;
-    return tcpConnect(host_port[0..colon], port);
+    const hp = splitHostPort(host_port) orelse return error.InvalidAddress;
+    return tcpConnect(hp.host, hp.port);
 }
 
 pub fn shutdownWrite(fd: std.posix.fd_t) void {
@@ -304,4 +394,22 @@ pub fn shutdownWrite(fd: std.posix.fd_t) void {
 
 pub fn milliTimestamp() i64 {
     return std.Io.Timestamp.now(io(), .real).toMilliseconds();
+}
+
+const testing = std.testing;
+
+test "splitHostPort" {
+    const a = splitHostPort("example.com:443").?;
+    try testing.expectEqualStrings("example.com", a.host);
+    try testing.expectEqual(@as(u16, 443), a.port);
+
+    const b = splitHostPort("[2606:4700::1111]:8443").?;
+    try testing.expectEqualStrings("2606:4700::1111", b.host);
+    try testing.expectEqual(@as(u16, 8443), b.port);
+
+    try testing.expectEqual(@as(?HostPort, null), splitHostPort("example.com"));
+    try testing.expectEqual(@as(?HostPort, null), splitHostPort("2606:4700::1111:443"));
+    try testing.expectEqual(@as(?HostPort, null), splitHostPort("host:bad"));
+    try testing.expectEqual(@as(?HostPort, null), splitHostPort(":80"));
+    try testing.expectEqual(@as(?HostPort, null), splitHostPort("[::1]"));
 }

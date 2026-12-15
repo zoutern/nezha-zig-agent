@@ -54,8 +54,24 @@ fn hexEncode(out: []u8, bytes: []const u8) []const u8 {
     return out[0 .. bytes.len * 2];
 }
 
-fn oom() Payload {
-    return .{ .successful = false, .data = @constCast("{\"error\":\"out of memory\"}") };
+fn oom(alloc: std.mem.Allocator) Payload {
+    const body = "{\"error\":\"out of memory\"}";
+    return .{ .successful = false, .data = alloc.dupe(u8, body) catch @panic("oom") };
+}
+
+/// disable_command_execute 门禁命中的任务类型。返回的 JSON 形状与 Go agent
+/// 的 mcpReply(<结果结构体>{Error: ...}) 一致（Successful=true，payload 内含 error 字段）。
+pub const Gate = enum { exec, fs_list, fs_read, fs_write, fs_delete };
+
+pub fn disabled(alloc: std.mem.Allocator, gate: Gate) Payload {
+    const body = switch (gate) {
+        .exec => "{\"exit_code\":0,\"stdout\":\"\",\"stderr\":\"\",\"duration_ms\":0,\"error\":\"agent disabled command execution\"}",
+        .fs_list => "{\"entries\":null,\"error\":\"agent disabled file operations\"}",
+        .fs_read => "{\"content\":\"\",\"encoding\":\"\",\"size\":0,\"error\":\"agent disabled file operations\"}",
+        .fs_write => "{\"size\":0,\"sha256\":\"\",\"error\":\"agent disabled file operations\"}",
+        .fs_delete => "{\"deleted_count\":0,\"error\":\"agent disabled file operations\"}",
+    };
+    return .{ .successful = true, .data = alloc.dupe(u8, body) catch @panic("oom") };
 }
 
 // ---------- 路径校验 ----------
@@ -95,7 +111,7 @@ pub fn fsList(alloc: std.mem.Allocator, task_data: []const u8) Payload {
 
     const clean = resolveFsPath(alloc, parsed.value.path) catch |e| switch (e) {
         error.InvalidPath => return replyJson(alloc, FsListResult{ .@"error" = "path must be absolute" }),
-        error.OutOfMemory => return oom(),
+        error.OutOfMemory => return oom(alloc),
     };
     defer alloc.free(clean);
 
@@ -134,7 +150,7 @@ pub fn fsList(alloc: std.mem.Allocator, task_data: []const u8) Payload {
             .is_symlink = if (entry.kind == .sym_link) true else null,
         }) catch break;
     }
-    const out = entries.toOwnedSlice(alloc) catch return oom();
+    const out = entries.toOwnedSlice(alloc) catch return oom(alloc);
     defer {
         for (out) |e| {
             alloc.free(e.name);
@@ -175,7 +191,7 @@ pub fn fsRead(alloc: std.mem.Allocator, task_data: []const u8) Payload {
 
     const clean = resolveFsPath(alloc, parsed.value.path) catch |e| switch (e) {
         error.InvalidPath => return replyJson(alloc, FsReadResult{ .content = "", .encoding = "", .size = 0, .@"error" = "path must be absolute" }),
-        error.OutOfMemory => return oom(),
+        error.OutOfMemory => return oom(alloc),
     };
     defer alloc.free(clean);
 
@@ -201,7 +217,7 @@ pub fn fsRead(alloc: std.mem.Allocator, task_data: []const u8) Payload {
     }
     const read_len: usize = @intCast(@min(want_len, total_size - offset));
 
-    const buf = alloc.alloc(u8, read_len) catch return oom();
+    const buf = alloc.alloc(u8, read_len) catch return oom(alloc);
     defer alloc.free(buf);
     const n: usize = file.readPositionalAll(io, buf, @intCast(offset)) catch |err| {
         return replyJson(alloc, FsReadResult{ .content = "", .encoding = "", .size = 0, .@"error" = @errorName(err) });
@@ -219,7 +235,7 @@ pub fn fsRead(alloc: std.mem.Allocator, task_data: []const u8) Payload {
 
     if (std.mem.eql(u8, encoding, "base64")) {
         const enc = std.base64.standard.Encoder;
-        const out = alloc.alloc(u8, enc.calcSize(n)) catch return oom();
+        const out = alloc.alloc(u8, enc.calcSize(n)) catch return oom(alloc);
         defer alloc.free(out);
         _ = enc.encode(out, data);
         return replyJson(alloc, FsReadResult{
@@ -267,7 +283,7 @@ pub fn fsWrite(alloc: std.mem.Allocator, task_data: []const u8) Payload {
 
     const clean = resolveFsPath(alloc, parsed.value.path) catch |e| switch (e) {
         error.InvalidPath => return replyJson(alloc, FsWriteResult{ .@"error" = "path must be absolute" }),
-        error.OutOfMemory => return oom(),
+        error.OutOfMemory => return oom(alloc),
     };
     defer alloc.free(clean);
 
@@ -282,7 +298,7 @@ pub fn fsWrite(alloc: std.mem.Allocator, task_data: []const u8) Payload {
         const sz = dec.calcSizeForSlice(parsed.value.content) catch {
             return replyJson(alloc, FsWriteResult{ .@"error" = "invalid base64" });
         };
-        const out = alloc.alloc(u8, sz) catch return oom();
+        const out = alloc.alloc(u8, sz) catch return oom(alloc);
         owned_data = out;
         dec.decode(out, parsed.value.content) catch {
             return replyJson(alloc, FsWriteResult{ .@"error" = "invalid base64" });
@@ -376,7 +392,7 @@ pub fn fsDelete(alloc: std.mem.Allocator, task_data: []const u8) Payload {
 
     const clean = resolveFsPath(alloc, parsed.value.path) catch |e| switch (e) {
         error.InvalidPath => return replyJson(alloc, FsDeleteResult{ .@"error" = "path must be absolute" }),
-        error.OutOfMemory => return oom(),
+        error.OutOfMemory => return oom(alloc),
     };
     defer alloc.free(clean);
 
@@ -825,16 +841,16 @@ pub fn exec(alloc: std.mem.Allocator, task_data: []const u8) Payload {
     if (max_out == 0) max_out = exec_default_max_output;
     if (max_out > exec_absolute_max_output) max_out = exec_absolute_max_output;
 
-    const argv_list = alloc.alloc([]const u8, 1 + request.args.len) catch return oom();
+    const argv_list = alloc.alloc([]const u8, 1 + request.args.len) catch return oom(alloc);
     defer alloc.free(argv_list);
     argv_list[0] = request.cmd;
     for (request.args, 0..) |a, i| argv_list[1 + i] = a;
 
-    var env_map = buildEnv(alloc, request.env) catch return oom();
+    var env_map = buildEnv(alloc, request.env) catch return oom(alloc);
     defer env_map.deinit();
 
     const result = execRun(alloc, argv_list, request, &env_map, max_out, timeout_sec) catch |err| {
-        const msg = std.fmt.allocPrint(alloc, "exec failed: {s}", .{@errorName(err)}) catch return oom();
+        const msg = std.fmt.allocPrint(alloc, "exec failed: {s}", .{@errorName(err)}) catch return oom(alloc);
         defer alloc.free(msg);
         return replyJson(alloc, ExecResult{ .@"error" = msg });
     };

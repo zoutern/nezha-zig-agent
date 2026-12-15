@@ -346,6 +346,9 @@ pub fn editAgentConfig(alloc: std.mem.Allocator, config_path: []const u8) !void 
         printFmt(alloc, "配置校验失败: {s}\n", .{@errorName(err)});
         return err;
     };
-    config_mod.save(alloc, &cfg) catch {};
+    config_mod.save(alloc, &cfg) catch |err| {
+        printFmt(alloc, "写入配置失败: {s}\n", .{@errorName(err)});
+        return err;
+    };
     printFmt(alloc, "\n配置已写入 {s}\n", .{config_path});
 }

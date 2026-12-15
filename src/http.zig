@@ -306,7 +306,11 @@ test "parse url" {
 test "get local dashboard" {
     compat.initForTests();
     const alloc = testing.allocator;
-    var resp = try get(alloc, "http://127.0.0.1:8008/", false, 5000);
+    var resp = get(alloc, "http://127.0.0.1:8008/", false, 5000) catch |err| switch (err) {
+        // 本地没有 dashboard 时跳过（CI/开发机不保证 8008 端口服务）
+        Error.ConnectFailed => return error.SkipZigTest,
+        else => return err,
+    };
     defer resp.deinit(alloc);
     try testing.expect(resp.status == 200);
     try testing.expect(resp.body.len > 0);

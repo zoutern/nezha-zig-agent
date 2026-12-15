@@ -213,6 +213,7 @@ test {
     _ = @import("pty.zig");
     _ = @import("http.zig");
     _ = @import("ping.zig");
+    _ = @import("dns.zig");
     _ = @import("geoip.zig");
     _ = @import("nat.zig");
     _ = @import("mcp.zig");

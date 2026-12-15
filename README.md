@@ -16,7 +16,9 @@ nezha 监控面板（[nezhahq/nezha](https://github.com/nezhahq/nezha)）agent �
   认证走 `client-uuid`/`client-secret` 元数据头。
 - **TLS（--tls / --insecure-tls）**：vendor 了 std TLS 客户端并打补丁加入 ALPN "h2"
   （gRPC over TLS 必需，std 原生不支持）。验证模式加载系统 CA，insecure 模式跳过校验。
-- **域名解析**：IP 字面量直接连接，域名走 `std.Io.net.HostName.lookup`（/etc/hosts + DNS）。
+- **域名解析**：IP 字面量直接连接；域名优先查 /etc/hosts；配置了 `dns` 时使用
+  内置 UDP 解析器（A + AAAA 并发查询、多服务器回退、2s 超时），否则回退
+  `std.Io.net.HostName.lookup`（系统 resolv.conf）。TCP 连接按解析结果逐个尝试。
 - **Web 终端**：type=8 (terminal_grpc) 任务 → IOStream 双向流桥接 PTY；
   自实现 Linux PTY（fork/setsid/TIOCSCTTY + TIOCSWINSZ resize），30s keepalive 空帧，
   attach 帧与输入/resize 帧协议与 Go agent 一致。
@@ -70,7 +72,7 @@ nezha 监控面板（[nezhahq/nezha](https://github.com/nezhahq/nezha)）agent �
 
 | 指标 | Go agent 2.3.5 | nezha-agent-zig |
 | --- | ---: | ---: |
-| linux-amd64 二进制（ReleaseSmall） | ~8.5 MB | **~605 KB** |
+| linux-amd64 二进制（ReleaseSmall） | ~8.5 MB | **~845 KB** |
 | 常驻 RSS | ~17 MB | **~1-3 MB** |
 | 线程数 | 9 | 3 |
 
@@ -78,7 +80,7 @@ nezha 监控面板（[nezhahq/nezha](https://github.com/nezhahq/nezha)）agent �
 
 ```sh
 zig build -Doptimize=ReleaseSmall -Dversion=0.2.0
-zig build test   # 30 个单元测试
+zig build test   # 60+ 单元测试
 
 # 方式一：命令行参数
 ./zig-out/bin/nezha-agent-zig -s <dashboard地址:端口> -p <agent_secret_key> --uuid <服务器uuid>
@@ -119,7 +121,8 @@ done
 
 | 文件 | 内容 |
 | --- | --- |
-| `src/compat.zig` | Zig 0.16 适配层：Threaded Io 实例、Mutex/带超时 Condition（futex）、linux socket/文件 syscall 封装 |
+| `src/compat.zig` | Zig 0.16 适配层：Threaded Io 实例、Mutex/带超时 Condition（futex）、linux socket/文件 syscall 封装、hosts/DNS 解析与 TCP 连接 |
+| `src/dns.zig` | 内置 UDP DNS 解析器（A/AAAA、压缩指针、多服务器、超时） |
 | `src/pb.zig` | protobuf wire format 读写 |
 | `src/proto.zig` | nezha 协议消息（proto/nezha.proto 对应） |
 | `src/hpack.zig` + `src/hpack_tables.zig` | HPACK 编解码（表数据由 python-hpack 生成，RFC 测试向量校验） |
@@ -133,8 +136,8 @@ done
 ## 尚未实现（对照 Go agent）
 
 - Windows/macOS/BSD 支持（当前为 Linux 专用；采集层深度依赖 /proc、/sys）
-- 自定义 DNS 服务器（config `dns` 已解析，解析仍走系统 resolv.conf；Go agent 会重定向
-  DefaultResolver）
+- 配置 `dns` 为空时 Go agent 使用内置公共 DNS 列表，本版回退系统解析器
+  （需要固定公共 DNS 时在 config.yml 的 `dns` 中显式配置）
 - `edit` 子命令为简化版（Go 用 survey 交互式多选，本版为逐项输入）
 - `disable_auto_update` 默认值与 Go 相反（Go 默认开启自动更新）。本版默认关闭：
   zig 版版本号（0.2.0）与官方发版（v2.3.5+）独立序列，开启后会用官方 Go 二进制

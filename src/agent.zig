@@ -18,6 +18,7 @@ const http_mod = @import("http.zig");
 const ping_mod = @import("ping.zig");
 const geoip_mod = @import("geoip.zig");
 const update_mod = @import("update.zig");
+const dns_mod = @import("dns.zig");
 
 pub const Config = config_mod.Config;
 
@@ -44,6 +45,8 @@ pub const Agent = struct {
     reload_mutex: compat.Mutex = .{},
     reload_gen: u64 = 0,
     reload_pending: ?Config = null,
+    /// pending 重载是否来自 ServerTransferApply（普通 ApplyConfig 不得打断它）
+    reload_is_transfer: bool = false,
     /// 当前活动连接（重载生效时需要断开重连）
     active_conn: ?*h2.Conn = null,
 
@@ -53,6 +56,7 @@ pub const Agent = struct {
         a.collector.skip_procs_count = cfg.skip_procs_count;
         a.collector.nic_allowlist = cfg.nic_allowlist;
         a.collector.disk_allowlist = cfg.hard_drive_partition_allowlist;
+        dns_mod.setServers(cfg.dns);
         return a;
     }
 
@@ -81,14 +85,20 @@ pub const Agent = struct {
 
     fn splitServer(self: *Agent) !struct { host: []const u8, port: u16 } {
         const server = self.cfg.server;
-        var host: []const u8 = server;
-        var port: u16 = if (self.cfg.tls) 443 else 5555;
-        if (std.mem.lastIndexOfScalar(u8, server, ':')) |colon| {
-            host = server[0..colon];
-            port = std.fmt.parseInt(u16, server[colon + 1 ..], 10) catch port;
+        const default_port: u16 = if (self.cfg.tls) 443 else 5555;
+        if (compat.splitHostPort(server)) |hp| return .{ .host = hp.host, .port = hp.port };
+
+        // 无端口的普通主机名，或裸 IPv6（不带端口）使用默认端口。
+        if (std.mem.findScalar(u8, server, ':') == null and server.len > 0) {
+            return .{ .host = server, .port = default_port };
         }
-        if (host.len == 0) return error.InvalidServer;
-        return .{ .host = host, .port = port };
+        if (server.len > 2 and server[0] == '[' and server[server.len - 1] == ']') {
+            return .{ .host = server[1 .. server.len - 1], .port = default_port };
+        }
+        if (std.Io.net.IpAddress.parseIp6(server, default_port)) |_| {
+            return .{ .host = server, .port = default_port };
+        } else |_| {}
+        return error.InvalidServer;
     }
 
     fn authMetadata(self: *Agent) [4]h2.HeaderPair {
@@ -104,8 +114,16 @@ pub const Agent = struct {
         const parts = try self.splitServer();
         const tls_mode: ?h2.TlsMode = if (!self.cfg.tls) null else if (self.cfg.insecure_tls) .insecure else .verify;
         const conn = try h2.Conn.connect(self.alloc, parts.host, parts.port, tls_mode);
-        defer conn.close();
+        defer {
+            // 必须在 close 前摘除，否则延迟重载线程会访问已释放的 Conn。
+            self.reload_mutex.lock();
+            if (self.active_conn == conn) self.active_conn = null;
+            self.reload_mutex.unlock();
+            conn.close();
+        }
+        self.reload_mutex.lock();
         self.active_conn = conn;
+        self.reload_mutex.unlock();
         logger.log("Connection to {s} established", .{self.cfg.server});
 
         const metadata = self.authMetadata();
@@ -346,7 +364,11 @@ pub const Agent = struct {
     /// 处理面板推送配置（对齐 Go handleApplyConfigTask / handleServerTransferApplyTask）：
     /// 解析 JSON → 校验 → 10 秒延迟落盘 + 换配置 + 重连。
     /// 非 transfer 拒绝轮换 client_secret；transfer 强制 32 位 base62 secret + TLS。
+    /// 整个 handler 持 reload_mutex（与 Go 一致）：保证"检查 pending → 排程"原子。
     pub fn handleApplyConfigTask(self: *Agent, payload: []const u8, is_transfer: bool) !ApplyPayload {
+        self.reload_mutex.lock();
+        defer self.reload_mutex.unlock();
+
         if (self.cfg.disable_command_execute) {
             return .{ .data = "此 Agent 已禁止命令执行 (DisableCommandExecute)", .successful = false };
         }
@@ -356,7 +378,8 @@ pub const Agent = struct {
             logger.log("Parsing Config failed: {s}", .{@errorName(err)});
             return .{ .data = @errorName(err), .successful = false };
         };
-        config_mod.validate(&tmp) catch |err| {
+        // 远程配置必须保留可重连的连接三要素（Go ValidateConfig(isRemoteEdit=true)）。
+        config_mod.validateForApply(&tmp) catch |err| {
             logger.log("Validate Config failed: {s}", .{@errorName(err)});
             return .{ .data = @errorName(err), .successful = false };
         };
@@ -364,6 +387,10 @@ pub const Agent = struct {
         if (!is_transfer) {
             if (!std.mem.eql(u8, tmp.client_secret, self.cfg.client_secret)) {
                 return .{ .data = "ApplyConfig rejected: client_secret rotation must use TaskTypeServerTransferApply", .successful = false };
+            }
+            // 普通 ApplyConfig 不能打断进行中的 server transfer（面板会等到 24h 超时）。
+            if (self.reload_pending != null and self.reload_is_transfer) {
+                return .{ .data = "另一条 server transfer 配置正在生效中，请稍后再试 (transfer reload in progress)", .successful = false };
             }
         } else {
             if (!validRotatedClientSecret(tmp.client_secret)) {
@@ -374,62 +401,63 @@ pub const Agent = struct {
             }
         }
 
-        self.scheduleReload(tmp);
+        if (!self.scheduleReloadLocked(tmp, is_transfer)) {
+            return .{ .data = "failed to schedule config reload", .successful = false };
+        }
         return .{ .data = "", .successful = true };
     }
 
     /// 排程 10 秒后生效的配置重载；后到的推送取代先前的（对齐 Go supersede 语义）。
-    fn scheduleReload(self: *Agent, new_cfg: Config) void {
-        self.reload_mutex.lock();
-        defer self.reload_mutex.unlock();
-        if (self.reload_pending != null) {
-            logger.log("Superseding pending reload with newer config", .{});
-        }
-        logger.log("Will reload workers in 10 seconds", .{});
+    /// 调用方必须已经持有 reload_mutex。
+    fn scheduleReloadLocked(self: *Agent, new_cfg: Config, is_transfer: bool) bool {
+        const had_pending = self.reload_pending != null;
+        const holder = self.alloc.create(PendingReload) catch return false;
         self.reload_gen += 1;
-        self.reload_pending = new_cfg;
-        const holder = self.alloc.create(PendingReload) catch return;
         holder.* = .{ .agent = self, .cfg = new_cfg, .gen = self.reload_gen };
         const t = std.Thread.spawn(.{}, PendingReload.run, .{holder}) catch {
             self.alloc.destroy(holder);
-            return;
+            return false;
         };
         t.detach();
+
+        // 线程已排程后才发布 pending：分配/创建线程失败不会留下永远 pending。
+        if (had_pending) logger.log("Superseding pending reload with newer config", .{});
+        logger.log("Will reload workers in 10 seconds", .{});
+        self.reload_pending = new_cfg;
+        self.reload_is_transfer = is_transfer;
+        return true;
     }
 
     fn applyPendingReload(self: *Agent, cfg_in: Config, gen: u64) void {
         var cfg = cfg_in;
-        {
-            self.reload_mutex.lock();
-            defer self.reload_mutex.unlock();
-            if (self.reload_gen != gen or self.reload_pending == null) {
-                // 已被更新的推送取代
-                return;
-            }
-        }
-        logger.log("Applying new configuration...", .{});
-        // save-first：先落盘再换内存配置（对齐 Go applyPendingReload 的崩溃安全顺序）
-        if (cfg.file_path.len > 0) {
-            config_mod.save(self.alloc, &cfg) catch |err| {
-                logger.log("Save new config failed: {s}", .{@errorName(err)});
-                return; // 保留 pending，面板可重试或再次推送取代
-            };
-        } else {
-            logger.log("Save new config failed: no config file path", .{});
+        // 与 Go 一致：save-first 全过程持锁，避免"老的 pending 正在写盘时
+        // 被新推送取代"导致磁盘落在旧配置、内存落在新配置。
+        self.reload_mutex.lock();
+        defer self.reload_mutex.unlock();
+
+        if (self.reload_gen != gen or self.reload_pending == null) {
+            // 已被更新的推送取代
             return;
         }
-        {
-            self.reload_mutex.lock();
-            defer self.reload_mutex.unlock();
-            if (self.reload_gen != gen) return; // 保存期间又被取代
-            self.reload_pending = null;
+        logger.log("Applying new configuration...", .{});
+        if (cfg.file_path.len == 0) {
+            logger.log("Save new config failed: no config file path", .{});
+            return; // 保留 pending，面板可重试或再次推送取代
         }
+        // save-first：先落盘再换内存配置（对齐 Go applyPendingReload 的崩溃安全顺序）
+        config_mod.save(self.alloc, &cfg) catch |err| {
+            logger.log("Save new config failed: {s}", .{@errorName(err)});
+            return; // 保留 pending
+        };
         // 原地换配置（字符串均为进程生命周期内存，旧值无需释放）
         self.cfg = cfg;
+        self.reload_pending = null;
+        self.reload_is_transfer = false;
         self.collector.skip_connection_count = cfg.skip_connection_count;
         self.collector.skip_procs_count = cfg.skip_procs_count;
         self.collector.nic_allowlist = cfg.nic_allowlist;
         self.collector.disk_allowlist = cfg.hard_drive_partition_allowlist;
+        dns_mod.setServers(cfg.dns);
         // 断开当前连接：stateLoop / task 流失败 → 外层 run() 以新配置重连
         if (self.active_conn) |c| c.markDead();
     }
@@ -754,8 +782,39 @@ const TaskSession = struct {
         var owned_data: ?[]u8 = null;
         defer if (owned_data) |d| self.agent.alloc.free(d);
 
+        // disable_command_execute 门禁（对齐 Go agent：Terminal/MCP 文件与执行任务
+        // 都受该开关约束；命中时只回执错误、不执行任何操作）。
+        if (self.agent.cfg.disable_command_execute) {
+            switch (task.type) {
+                proto.task_type.terminal_grpc => {
+                    logger.log("此 Agent 已禁止命令执行", .{});
+                    return;
+                },
+                proto.task_type.exec, proto.task_type.fs_list, proto.task_type.fs_read, proto.task_type.fs_write, proto.task_type.fs_delete => {
+                    const gate: mcp_mod.Gate = switch (task.type) {
+                        proto.task_type.exec => .exec,
+                        proto.task_type.fs_list => .fs_list,
+                        proto.task_type.fs_read => .fs_read,
+                        proto.task_type.fs_write => .fs_write,
+                        proto.task_type.fs_delete => .fs_delete,
+                        else => unreachable,
+                    };
+                    const payload = mcp_mod.disabled(self.agent.alloc, gate);
+                    defer self.agent.alloc.free(payload.data);
+                    result = .{ .id = task.id, .type = task.type, .data = payload.data, .successful = payload.successful };
+                    var w = pb.Writer.init(self.agent.alloc);
+                    defer w.deinit();
+                    try result.encode(&w);
+                    try call.sendMessage(w.items());
+                    logger.log("task {d} rejected (command execution disabled)", .{task.id});
+                    return;
+                },
+                else => {},
+            }
+        }
+
         switch (task.type) {
-            proto.task_type.terminal_grpc, proto.task_type.terminal => {
+            proto.task_type.terminal_grpc => {
                 // 终端任务不回 TaskResult（与 Go agent 一致）
                 spawnTerminalSessionImpl(self.agent, self.conn, self.authority, &self.metadata, task.data) catch |err| {
                     logger.log("terminal session failed to start: {s}", .{@errorName(err)});
@@ -897,10 +956,7 @@ const TaskSession = struct {
                 }
                 logger.log("ICMP-Ping Task: {s}", .{task.data});
                 const target = task.data;
-                var ipv4: [4]u8 = undefined;
-                if (compat.resolveHostV4(target)) |v4| {
-                    ipv4 = v4;
-                } else {
+                const ip = compat.resolveHost(target) orelse {
                     result = .{ .id = task.id, .type = task.type, .data = "cannot resolve host", .successful = false };
                     var w = pb.Writer.init(self.agent.alloc);
                     defer w.deinit();
@@ -908,8 +964,8 @@ const TaskSession = struct {
                     try call.sendMessage(w.items());
                     logger.log("task {d} result sent (failed: resolve)", .{task.id});
                     return;
-                }
-                const r = ping_mod.pingV4(ipv4, 20_000);
+                };
+                const r = ping_mod.pingIp(ip, 20_000);
                 if (r.received == 0) {
                     result = .{ .id = task.id, .type = task.type, .data = "pockets recv 0", .successful = false };
                 } else {
@@ -926,19 +982,34 @@ const TaskSession = struct {
                     return;
                 }
                 logger.log("TCP-Ping Task: {s}", .{task.data});
-                const colon = std.mem.lastIndexOfScalar(u8, task.data, ':');
-                if (colon == null) {
-                    result = .{ .id = task.id, .type = task.type, .data = "invalid address", .successful = false };
+                // 对齐 Go net.SplitHostPort：必须带端口，IPv6 需 [::1]:port
+                const hp = compat.splitHostPort(task.data) orelse {
+                    const msg = "address must be host:port (IPv6 as [addr]:port)";
+                    result = .{ .id = task.id, .type = task.type, .data = msg, .successful = false };
                     var w = pb.Writer.init(self.agent.alloc);
                     defer w.deinit();
                     try result.encode(&w);
                     try call.sendMessage(w.items());
                     return;
+                };
+                const resolved = compat.resolveHost(hp.host) orelse {
+                    const msg = try std.fmt.allocPrint(self.agent.alloc, "lookup {s}: no such host", .{hp.host});
+                    owned_data = msg;
+                    result = .{ .id = task.id, .type = task.type, .data = msg, .successful = false };
+                    var w = pb.Writer.init(self.agent.alloc);
+                    defer w.deinit();
+                    try result.encode(&w);
+                    try call.sendMessage(w.items());
+                    return;
+                };
+                var ip = resolved;
+                switch (ip) {
+                    .ip4 => |*v4| v4.port = hp.port,
+                    .ip6 => |*v6| v6.port = hp.port,
                 }
-                const host = task.data[0..colon.?];
-                const port = std.fmt.parseInt(u16, task.data[colon.? + 1 ..], 10) catch 80;
                 const started = compat.nanoTimestamp();
-                const stream = compat.tcpConnect(host, port) catch |err| {
+                // Go: net.DialTimeout("tcp", addr, 10s)
+                const stream = compat.tcpConnectIpTimeout(ip, 10_000) catch |err| {
                     const msg = try std.fmt.allocPrint(self.agent.alloc, "connect failed: {s}", .{@errorName(err)});
                     owned_data = msg;
                     result = .{ .id = task.id, .type = task.type, .data = msg, .successful = false };
@@ -972,7 +1043,8 @@ const TaskSession = struct {
                     return;
                 }
                 const started = compat.nanoTimestamp();
-                const resp = http_mod.get(self.agent.alloc, task.data, true, 20_000) catch |err| {
+                // 对齐 Go：默认校验证书（Go agent 不跳过 TLS 验证）
+                const resp = http_mod.get(self.agent.alloc, task.data, false, 20_000) catch |err| {
                     const msg = try std.fmt.allocPrint(self.agent.alloc, "request failed: {s}", .{@errorName(err)});
                     owned_data = msg;
                     result = .{ .id = task.id, .type = task.type, .data = msg, .successful = false };

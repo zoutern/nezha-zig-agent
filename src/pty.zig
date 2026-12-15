@@ -215,7 +215,10 @@ pub const Pty = struct {
     /// 终止子进程组（setsid 后 pgid == pid）并关闭主端。
     pub fn close(self: *Pty) void {
         if (self.pid > 0) {
+            // 先杀进程组；setsid 失败或 shell 自带进程组时再直接杀子进程，
+            // 避免 wait4 永久阻塞。
             _ = linux.kill(-self.pid, .KILL);
+            _ = linux.kill(self.pid, .KILL);
             var status: u32 = 0;
             _ = linux.wait4(self.pid, &status, 0, null);
             self.pid = 0;

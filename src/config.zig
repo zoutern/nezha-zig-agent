@@ -70,7 +70,8 @@ pub fn load(alloc: std.mem.Allocator, file_path: []const u8) ParseError!Config {
     return cfg;
 }
 
-/// 对齐 Go ValidateConfig 的取值规整与校验（不含 server/secret/uuid 非空校验）。
+/// 对齐 Go ValidateConfig 的取值规整与校验（不含 server/secret/uuid 非空校验，
+/// 因为 CLI 旗标可能稍后覆盖）。面板远程下发配置必须用 validateForApply。
 pub fn validate(cfg: *Config) !void {
     if (cfg.report_delay == 0) cfg.report_delay = 3;
     if (cfg.report_delay < 1 or cfg.report_delay > 4) return error.InvalidReportDelay;
@@ -82,6 +83,29 @@ pub fn validate(cfg: *Config) !void {
     for (cfg.custom_ip_api) |api_url| {
         if (!hasHttpScheme(api_url)) return error.InvalidCustomIPApi;
     }
+}
+
+/// 远程下发配置（ApplyConfig / ServerTransferApply）的完整校验：
+/// 在 validate 的基础上检查连接三要素。Go agent 的 ValidateConfig 对远程编辑
+/// 同样要求 server/client_secret/uuid 合法——一旦把这三者改成空值落盘，
+/// agent 就再也连不回面板、也没法再远程改回来。
+pub fn validateForApply(cfg: *Config) !void {
+    try validate(cfg);
+    if (cfg.server.len == 0) return error.InvalidServer;
+    if (cfg.client_secret.len == 0) return error.InvalidClientSecret;
+    if (!isValidUuid(cfg.uuid)) return error.InvalidUuid;
+}
+
+/// UUID 形态校验（8-4-4-4-12 十六进制，大小写均可）。
+pub fn isValidUuid(s: []const u8) bool {
+    if (s.len != 36) return false;
+    for (s, 0..) |c, i| {
+        switch (i) {
+            8, 13, 18, 23 => if (c != '-') return false,
+            else => if (!std.ascii.isHex(c)) return false,
+        }
+    }
+    return true;
 }
 
 fn hasHttpScheme(url: []const u8) bool {
@@ -103,68 +127,293 @@ pub fn overrideFromFlags(cfg: *Config, server: ?[]const u8, secret: ?[]const u8,
 }
 
 // ---------------------------------------------------------------------------
-// 极简 YAML 解析：key: value / key: + "- item" 列表 / key: + "name: bool" map
+// 极简 YAML 解析：key: value / key: + "- item" 列表 / key: + "name: bool" map。
+// 支持行内 flow 集合（dns: [1.1.1.1, 8.8.8.8]、nic_allowlist: {eth0: true}）、
+// 单/双引号标量（含转义）以及行尾注释。
 
-fn parseYamlInto(alloc: std.mem.Allocator, cfg: *Config, content: []const u8) ParseError!void {
-    var current_list_key: ?[]const u8 = null;
-    var current_map_key: ?[]const u8 = null;
-    var list: std.ArrayList([]const u8) = .empty;
-    errdefer list.deinit(alloc);
-    var map: std.ArrayList(NicEntry) = .empty;
-    errdefer map.deinit(alloc);
+fn isYamlSpace(c: u8) bool {
+    return c == ' ' or c == '\t';
+}
 
-    var lines = std.mem.splitScalar(u8, content, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
+fn isListKey(key: []const u8) bool {
+    return std.mem.eql(u8, key, "hard_drive_partition_allowlist") or
+        std.mem.eql(u8, key, "dns") or
+        std.mem.eql(u8, key, "custom_ip_api");
+}
 
-        // 缩进子项（列表 "- item" 或 map "name: value"）
-        const trimmed = std.mem.trimStart(u8, line, " \t");
-        const is_indented = trimmed.len < line.len;
-        if (is_indented and std.mem.startsWith(u8, trimmed, "- ")) {
-            const item = std.mem.trim(u8, trimmed[2..], " \"'");
-            if (current_list_key) |key| {
-                appendListValue(alloc, cfg, key, item) catch return error.OutOfMemory;
+/// 去掉行内注释：`#` 仅在引号外、且位于行首或空白之后时才开始注释。
+fn stripComment(line: []const u8) []const u8 {
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        const c = line[i];
+        if (quote != 0) {
+            if (quote == '"' and c == '\\') {
+                i += 1;
+                continue;
+            }
+            if (c == quote) {
+                if (quote == '\'' and i + 1 < line.len and line[i + 1] == '\'') {
+                    i += 1;
+                    continue;
+                }
+                quote = 0;
+            }
+        } else if (c == '"' or c == '\'') {
+            quote = c;
+        } else if (c == '#' and (i == 0 or isYamlSpace(line[i - 1]))) {
+            return line[0..i];
+        }
+    }
+    return line;
+}
+
+/// 在引号/嵌套集合之外查找字符（用于 key: value 的冒号）。
+fn indexOfUnquoted(line: []const u8, needle: u8) ?usize {
+    var quote: u8 = 0;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        const c = line[i];
+        if (quote != 0) {
+            if (quote == '"' and c == '\\') {
+                i += 1;
+                continue;
+            }
+            if (c == quote) {
+                if (quote == '\'' and i + 1 < line.len and line[i + 1] == '\'') {
+                    i += 1;
+                    continue;
+                }
+                quote = 0;
             }
             continue;
         }
+        switch (c) {
+            '"', '\'' => quote = c,
+            '[', '{' => depth += 1,
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+        if (depth == 0 and c == needle) return i;
+    }
+    return null;
+}
 
-        // 缩进的 map 子项 "  name: true"
-        if (is_indented and std.mem.indexOfScalar(u8, trimmed, ':') != null) {
-            if (current_map_key) |key| {
-                const colon = std.mem.indexOfScalar(u8, trimmed, ':').?;
-                const name = std.mem.trim(u8, trimmed[0..colon], " \"'");
-                const value = std.mem.trim(u8, trimmed[colon + 1 ..], " \"'");
-                if (std.mem.eql(u8, key, "nic_allowlist")) {
+fn unescapeDouble(alloc: std.mem.Allocator, s: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c != '\\' or i + 1 >= s.len) {
+            try out.append(alloc, c);
+            continue;
+        }
+        i += 1;
+        switch (s[i]) {
+            'n' => try out.append(alloc, '\n'),
+            'r' => try out.append(alloc, '\r'),
+            't' => try out.append(alloc, '\t'),
+            '"' => try out.append(alloc, '"'),
+            '\\' => try out.append(alloc, '\\'),
+            '0' => try out.append(alloc, 0),
+            else => {
+                try out.append(alloc, '\\');
+                try out.append(alloc, s[i]);
+            },
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// 解析 YAML 标量：去空白、去引号并处理转义。返回值由调用者释放。
+fn parseScalar(alloc: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const s = std.mem.trim(u8, raw, " \t");
+    if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') {
+        return unescapeDouble(alloc, s[1 .. s.len - 1]);
+    }
+    if (s.len >= 2 and s[0] == '\'' and s[s.len - 1] == '\'') {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        var i: usize = 1;
+        while (i + 1 < s.len) : (i += 1) {
+            if (s[i] == '\'' and s[i + 1] == '\'') {
+                try out.append(alloc, '\'');
+                i += 1;
+            } else {
+                try out.append(alloc, s[i]);
+            }
+        }
+        return out.toOwnedSlice(alloc);
+    }
+    return alloc.dupe(u8, s);
+}
+
+/// 切分 flow 集合内容（忽略引号内与嵌套 []/{} 中的分隔符）。
+fn splitFlow(alloc: std.mem.Allocator, inner: []const u8, sep: u8) ![][]const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(alloc);
+    var quote: u8 = 0;
+    var depth: usize = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < inner.len) : (i += 1) {
+        const c = inner[i];
+        if (quote != 0) {
+            if (quote == '"' and c == '\\') {
+                i += 1;
+                continue;
+            }
+            if (c == quote) {
+                if (quote == '\'' and i + 1 < inner.len and inner[i + 1] == '\'') {
+                    i += 1;
+                    continue;
+                }
+                quote = 0;
+            }
+            continue;
+        }
+        switch (c) {
+            '"', '\'' => quote = c,
+            '[', '{' => depth += 1,
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+        if (depth == 0 and c == sep) {
+            try out.append(alloc, std.mem.trim(u8, inner[start..i], " \t"));
+            start = i + 1;
+        }
+    }
+    const tail = std.mem.trim(u8, inner[start..], " \t");
+    if (tail.len > 0 or out.items.len > 0) try out.append(alloc, tail);
+    return out.toOwnedSlice(alloc);
+}
+
+fn parseFlowListInto(alloc: std.mem.Allocator, cfg: *Config, key: []const u8, raw: []const u8) ParseError!void {
+    const s = std.mem.trim(u8, raw, " \t");
+    if (s.len < 2 or s[0] != '[' or s[s.len - 1] != ']') return error.InvalidConfig;
+    const items = splitFlow(alloc, s[1 .. s.len - 1], ',') catch return error.OutOfMemory;
+    defer alloc.free(items);
+    for (items) |item_raw| {
+        if (item_raw.len == 0) continue;
+        const item = parseScalar(alloc, item_raw) catch return error.OutOfMemory;
+        appendListValue(alloc, cfg, key, item) catch {
+            alloc.free(item);
+            return error.OutOfMemory;
+        };
+        alloc.free(item);
+    }
+}
+
+fn parseFlowMapInto(alloc: std.mem.Allocator, cfg: *Config, raw: []const u8) ParseError!void {
+    const s = std.mem.trim(u8, raw, " \t");
+    if (s.len < 2 or s[0] != '{' or s[s.len - 1] != '}') return error.InvalidConfig;
+    const items = splitFlow(alloc, s[1 .. s.len - 1], ',') catch return error.OutOfMemory;
+    defer alloc.free(items);
+    for (items) |item_raw| {
+        if (item_raw.len == 0) continue;
+        const colon = indexOfUnquoted(item_raw, ':') orelse continue;
+        const name = parseScalar(alloc, item_raw[0..colon]) catch return error.OutOfMemory;
+        const value = parseScalar(alloc, item_raw[colon + 1 ..]) catch {
+            alloc.free(name);
+            return error.OutOfMemory;
+        };
+        cfg.nic_allowlist = appendSlice(NicEntry, alloc, cfg.nic_allowlist, .{
+            .name = name,
+            .allow = boolish(value),
+        }) catch {
+            alloc.free(name);
+            alloc.free(value);
+            return error.OutOfMemory;
+        };
+        alloc.free(value);
+    }
+}
+
+fn parseYamlInto(alloc: std.mem.Allocator, cfg: *Config, content: []const u8) ParseError!void {
+    var current_list_key: ?[]const u8 = null;
+    var current_map_key = false;
+
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw_line| {
+        const no_comment = stripComment(raw_line);
+        const line = std.mem.trimEnd(u8, no_comment, " \t\r");
+        if (line.len == 0) continue;
+
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        const is_indented = trimmed.len < line.len;
+
+        if (is_indented) {
+            // 列表项 "- item"
+            if (trimmed.len > 0 and trimmed[0] == '-' and (trimmed.len == 1 or isYamlSpace(trimmed[1]))) {
+                if (current_list_key) |key| {
+                    const item = parseScalar(alloc, trimmed[1..]) catch return error.OutOfMemory;
+                    appendListValue(alloc, cfg, key, item) catch {
+                        alloc.free(item);
+                        return error.OutOfMemory;
+                    };
+                    alloc.free(item);
+                }
+                continue;
+            }
+            // 缩进的 map 子项 "name: true"（仅 nic_allowlist）
+            if (current_map_key) {
+                if (indexOfUnquoted(trimmed, ':')) |colon| {
+                    const name = parseScalar(alloc, trimmed[0..colon]) catch return error.OutOfMemory;
+                    const value = parseScalar(alloc, trimmed[colon + 1 ..]) catch {
+                        alloc.free(name);
+                        return error.OutOfMemory;
+                    };
                     cfg.nic_allowlist = appendSlice(NicEntry, alloc, cfg.nic_allowlist, .{
-                        .name = alloc.dupe(u8, name) catch return error.OutOfMemory,
+                        .name = name,
                         .allow = boolish(value),
-                    }) catch return error.OutOfMemory;
+                    }) catch {
+                        alloc.free(name);
+                        alloc.free(value);
+                        return error.OutOfMemory;
+                    };
+                    alloc.free(value);
                 }
             }
             continue;
         }
 
-        // 顶层 "key: value"
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const key = std.mem.trim(u8, line[0..colon], " ");
-        const value_raw = std.mem.trim(u8, line[colon + 1 ..], " ");
-
         current_list_key = null;
-        current_map_key = null;
+        current_map_key = false;
 
-        if (value_raw.len == 0) {
-            // 列表或空值：后面的 "- item" 归属此 key
-            if (std.mem.eql(u8, key, "hard_drive_partition_allowlist") or
-                std.mem.eql(u8, key, "dns") or std.mem.eql(u8, key, "custom_ip_api"))
-            {
-                current_list_key = alloc.dupe(u8, key) catch return error.OutOfMemory;
-            } else if (std.mem.eql(u8, key, "nic_allowlist")) {
-                current_map_key = key;
+        const colon = indexOfUnquoted(line, ':') orelse continue;
+        const key = std.mem.trim(u8, line[0..colon], " \t");
+        const value_raw = std.mem.trim(u8, line[colon + 1 ..], " \t");
+
+        if (isListKey(key)) {
+            if (value_raw.len == 0) {
+                current_list_key = key;
+            } else if (value_raw[0] == '[') {
+                try parseFlowListInto(alloc, cfg, key, value_raw);
+            } else {
+                const item = parseScalar(alloc, value_raw) catch return error.OutOfMemory;
+                appendListValue(alloc, cfg, key, item) catch {
+                    alloc.free(item);
+                    return error.OutOfMemory;
+                };
+                alloc.free(item);
             }
             continue;
         }
-        const value = std.mem.trim(u8, value_raw, "\"'");
+
+        if (std.mem.eql(u8, key, "nic_allowlist")) {
+            if (value_raw.len == 0) {
+                current_map_key = true;
+            } else if (value_raw[0] == '{') {
+                try parseFlowMapInto(alloc, cfg, value_raw);
+            }
+            continue;
+        }
+
+        if (value_raw.len == 0) continue; // 非列表字段的空值：忽略
+        const value = parseScalar(alloc, value_raw) catch return error.OutOfMemory;
+        defer alloc.free(value);
         setValue(alloc, cfg, key, value) catch return error.OutOfMemory;
     }
 }
@@ -234,11 +483,17 @@ fn setValue(alloc: std.mem.Allocator, cfg: *Config, key: []const u8, value: []co
     }
 }
 
+/// YAML 1.1 布尔（sigs.k8s.io/yaml 同款语义）：true/false、yes/no、on/off、1/0。
 fn boolish(v: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(v, "true") or std.mem.eql(u8, v, "1");
+    const s = std.mem.trim(u8, v, " \t");
+    return std.ascii.eqlIgnoreCase(s, "true") or
+        std.ascii.eqlIgnoreCase(s, "yes") or
+        std.ascii.eqlIgnoreCase(s, "on") or
+        std.mem.eql(u8, s, "1");
 }
 
-/// NZ_* 环境变量覆盖（键名去掉前缀后小写匹配）
+/// NZ_* 环境变量覆盖（键名去掉前缀后小写匹配）。标量走 setValue，
+/// 列表（逗号分隔）与 nic_allowlist（name=true,...）单独处理。
 fn applyEnv(alloc: std.mem.Allocator, cfg: *Config) !void {
     var map = try compat.environMap(alloc);
     defer map.deinit();
@@ -249,40 +504,40 @@ fn applyEnv(alloc: std.mem.Allocator, cfg: *Config) !void {
         const key = try std.ascii.allocLowerString(alloc, raw_key["NZ_".len..]);
         defer alloc.free(key);
         const value = entry.value_ptr.*;
-        if (std.mem.eql(u8, key, "server")) {
-            cfg.server = try alloc.dupe(u8, value);
-        } else if (std.mem.eql(u8, key, "client_secret")) {
-            cfg.client_secret = try alloc.dupe(u8, value);
-        } else if (std.mem.eql(u8, key, "uuid")) {
-            cfg.uuid = try alloc.dupe(u8, value);
-        } else if (std.mem.eql(u8, key, "tls")) {
-            cfg.tls = boolish(value);
-        } else if (std.mem.eql(u8, key, "insecure_tls")) {
-            cfg.insecure_tls = boolish(value);
-            if (cfg.insecure_tls) cfg.tls = true;
-        } else if (std.mem.eql(u8, key, "debug")) {
-            cfg.debug = boolish(value);
-        } else if (std.mem.eql(u8, key, "gpu")) {
-            cfg.gpu = boolish(value);
-        } else if (std.mem.eql(u8, key, "temperature")) {
-            cfg.temperature = boolish(value);
-        } else if (std.mem.eql(u8, key, "report_delay")) {
-            cfg.report_delay = std.fmt.parseInt(u32, value, 10) catch cfg.report_delay;
-        } else if (std.mem.eql(u8, key, "disable_command_execute")) {
-            cfg.disable_command_execute = boolish(value);
-        } else if (std.mem.eql(u8, key, "disable_nat")) {
-            cfg.disable_nat = boolish(value);
-        } else if (std.mem.eql(u8, key, "disable_send_query")) {
-            cfg.disable_send_query = boolish(value);
-        } else if (std.mem.eql(u8, key, "use_gitee_to_upgrade")) {
-            cfg.use_gitee_to_upgrade = boolish(value);
-        } else if (std.mem.eql(u8, key, "use_atomgit_to_upgrade")) {
-            cfg.use_atomgit_to_upgrade = boolish(value);
-        } else if (std.mem.eql(u8, key, "self_update_period")) {
-            cfg.self_update_period = std.fmt.parseInt(u32, value, 10) catch cfg.self_update_period;
-        } else if (std.mem.eql(u8, key, "ip_report_period")) {
-            cfg.ip_report_period = std.fmt.parseInt(u32, value, 10) catch cfg.ip_report_period;
+
+        if (isListKey(key)) {
+            try applyEnvList(alloc, cfg, key, value);
+        } else if (std.mem.eql(u8, key, "nic_allowlist")) {
+            try applyEnvNicMap(alloc, cfg, value);
+        } else {
+            setValue(alloc, cfg, key, value) catch return error.OutOfMemory;
         }
+    }
+}
+
+fn applyEnvList(alloc: std.mem.Allocator, cfg: *Config, key: []const u8, value: []const u8) !void {
+    var it = std.mem.splitScalar(u8, value, ',');
+    while (it.next()) |raw| {
+        const item = std.mem.trim(u8, raw, " \t");
+        if (item.len == 0) continue;
+        try appendListValue(alloc, cfg, key, item);
+    }
+}
+
+/// NZ_NIC_ALLOWLIST="eth0=true,eth1=false"
+fn applyEnvNicMap(alloc: std.mem.Allocator, cfg: *Config, value: []const u8) !void {
+    var it = std.mem.splitScalar(u8, value, ',');
+    while (it.next()) |raw| {
+        const item = std.mem.trim(u8, raw, " \t");
+        if (item.len == 0) continue;
+        const sep = std.mem.indexOfAny(u8, item, "=:") orelse item.len;
+        const name = std.mem.trim(u8, item[0..sep], " \t");
+        if (name.len == 0) continue;
+        const allow_raw = if (sep < item.len) item[sep + 1 ..] else "true";
+        cfg.nic_allowlist = try appendSlice(NicEntry, alloc, cfg.nic_allowlist, .{
+            .name = try alloc.dupe(u8, name),
+            .allow = boolish(allow_raw),
+        });
     }
 }
 
@@ -655,14 +910,28 @@ pub fn save(alloc: std.mem.Allocator, cfg: *Config) !void {
     try w.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{cfg.ip_report_period}) catch "1800");
     try w.appendSlice(alloc, "\n");
 
-    const file = std.Io.Dir.createFileAbsolute(compat.io(), cfg.file_path, .{ .truncate = true }) catch return;
+    // 错误必须上抛：ApplyConfig 的 save-first 语义依赖"落盘失败就不换配置"，
+    // 这里静默吞掉写入错误会让 agent 内存配置与磁盘配置分叉。
+    const file = try std.Io.Dir.createFileAbsolute(compat.io(), cfg.file_path, .{ .truncate = true });
     defer file.close(compat.io());
-    _ = file.writePositionalAll(compat.io(), out.items, 0) catch return;
+    // client_secret 在文件里：对齐 Go Save()，收紧到 0600。
+    try file.setPermissions(compat.io(), std.Io.File.Permissions.fromMode(0o600));
+    try file.writePositionalAll(compat.io(), out.items, 0);
+    try file.sync(compat.io());
 }
 
 fn appendQuoted(alloc: std.mem.Allocator, w: *std.ArrayList(u8), s: []const u8) !void {
     try w.append(alloc, '"');
-    try w.appendSlice(alloc, s);
+    for (s) |c| {
+        switch (c) {
+            '"' => try w.appendSlice(alloc, "\\\""),
+            '\\' => try w.appendSlice(alloc, "\\\\"),
+            '\n' => try w.appendSlice(alloc, "\\n"),
+            '\r' => try w.appendSlice(alloc, "\\r"),
+            '\t' => try w.appendSlice(alloc, "\\t"),
+            else => try w.append(alloc, c),
+        }
+    }
     try w.append(alloc, '"');
 }
 
@@ -798,4 +1067,103 @@ test "validate config rules" {
     try std.testing.expectError(error.InvalidCustomIPApi, validate(&cfg));
     cfg.custom_ip_api = &.{"http://example.com/ip"};
     try validate(&cfg);
+}
+
+test "parse yaml flow collections, quotes, comments and yaml booleans" {
+    const alloc = std.heap.page_allocator;
+    const yaml =
+        \\# leading comment
+        \\server: "1.2.3.4:8008"   # trailing comment
+        \\client_secret: 'a''b#c'
+        \\uuid: 550e8400-e29b-41d4-a716-446655440000
+        \\gpu: yes
+        \\temperature: off
+        \\debug: 1
+        \\report_delay: 2
+        \\dns: [1.1.1.1, "8.8.8.8:53"] # inline list
+        \\custom_ip_api: ["https://a/b?x=1#frag", 'https://c']
+        \\hard_drive_partition_allowlist:
+        \\  - "/dev/sda1" # item comment
+        \\  - /dev/sdb1
+        \\nic_allowlist: {eth0: true, "eth1": false}
+        \\
+    ;
+    var cfg = Config{};
+    try parseYamlInto(alloc, &cfg, yaml);
+    try std.testing.expectEqualStrings("1.2.3.4:8008", cfg.server);
+    try std.testing.expectEqualStrings("a'b#c", cfg.client_secret);
+    try std.testing.expect(cfg.gpu);
+    try std.testing.expect(!cfg.temperature);
+    try std.testing.expect(cfg.debug);
+    try std.testing.expectEqual(@as(u32, 2), cfg.report_delay);
+    try std.testing.expectEqual(@as(usize, 2), cfg.dns.len);
+    try std.testing.expectEqualStrings("8.8.8.8:53", cfg.dns[1]);
+    try std.testing.expectEqual(@as(usize, 2), cfg.custom_ip_api.len);
+    try std.testing.expectEqualStrings("https://a/b?x=1#frag", cfg.custom_ip_api[0]);
+    try std.testing.expectEqual(@as(usize, 2), cfg.hard_drive_partition_allowlist.len);
+    try std.testing.expectEqualStrings("/dev/sda1", cfg.hard_drive_partition_allowlist[0]);
+    try std.testing.expectEqual(@as(usize, 2), cfg.nic_allowlist.len);
+    try std.testing.expect(std.mem.eql(u8, cfg.nic_allowlist[0].name, "eth0") or std.mem.eql(u8, cfg.nic_allowlist[1].name, "eth0"));
+    try std.testing.expect(!cfg.nic_allowlist[1].allow);
+}
+
+test "parse yaml block list keeps state across comments and CRLF" {
+    const alloc = std.heap.page_allocator;
+    const yaml = "dns:\r\n  - 9.9.9.9\r\n# comment line\r\n  - 1.0.0.1\r\nnic_allowlist:\r\n  eth0: true\r\n";
+    var cfg = Config{};
+    try parseYamlInto(alloc, &cfg, yaml);
+    try std.testing.expectEqual(@as(usize, 2), cfg.dns.len);
+    try std.testing.expectEqualStrings("1.0.0.1", cfg.dns[1]);
+    try std.testing.expectEqual(@as(usize, 1), cfg.nic_allowlist.len);
+    try std.testing.expect(cfg.nic_allowlist[0].allow);
+}
+
+test "validateForApply requires connection triple" {
+    var cfg = Config{ .server = "host:8008", .client_secret = "secret" };
+    try std.testing.expectError(error.InvalidUuid, validateForApply(&cfg));
+    cfg.uuid = "550e8400-e29b-41d4-a716-446655440000";
+    try validateForApply(&cfg);
+
+    cfg.server = "";
+    try std.testing.expectError(error.InvalidServer, validateForApply(&cfg));
+    cfg.server = "host:8008";
+    cfg.client_secret = "";
+    try std.testing.expectError(error.InvalidClientSecret, validateForApply(&cfg));
+    cfg.client_secret = "secret";
+    cfg.uuid = "not-a-uuid";
+    try std.testing.expectError(error.InvalidUuid, validateForApply(&cfg));
+}
+
+test "save writes a parseable config with escaped values" {
+    compat.initForTests();
+    const alloc = std.heap.page_allocator;
+    const path = try std.fmt.allocPrintSentinel(alloc, "/tmp/opencode/nezha-config-save-{d}.yml", .{std.os.linux.getpid()}, 0);
+    defer alloc.free(path);
+    defer std.Io.Dir.deleteFileAbsolute(compat.io(), path) catch {};
+
+    var cfg = Config{
+        .file_path = path,
+        .server = "example.com:443",
+        .client_secret = "a\"b\\c\nd",
+        .uuid = "550e8400-e29b-41d4-a716-446655440000",
+        .report_delay = 2,
+    };
+    cfg.dns = &.{ "1.1.1.1", "[2606:4700::1111]:53" };
+    cfg.custom_ip_api = &.{"https://example.com/ip?x=1#y"};
+    cfg.nic_allowlist = &.{.{ .name = "eth0", .allow = true }};
+    try save(alloc, &cfg);
+
+    var buf: [8192]u8 = undefined;
+    const content = compat.readFileNoSeek(path, &buf) orelse return error.Unexpected;
+    var parsed = Config{};
+    try parseYamlInto(alloc, &parsed, content);
+    try std.testing.expectEqualStrings(cfg.server, parsed.server);
+    try std.testing.expectEqualStrings(cfg.client_secret, parsed.client_secret);
+    try std.testing.expectEqualStrings(cfg.uuid, parsed.uuid);
+    try std.testing.expectEqual(@as(u32, 2), parsed.report_delay);
+    try std.testing.expectEqual(@as(usize, 2), parsed.dns.len);
+    try std.testing.expectEqualStrings("[2606:4700::1111]:53", parsed.dns[1]);
+    try std.testing.expectEqualStrings("https://example.com/ip?x=1#y", parsed.custom_ip_api[0]);
+    try std.testing.expectEqual(@as(usize, 1), parsed.nic_allowlist.len);
+    try std.testing.expect(parsed.nic_allowlist[0].allow);
 }
