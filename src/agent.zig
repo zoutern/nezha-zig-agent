@@ -113,6 +113,10 @@ pub const Agent = struct {
     host_mutex: compat.Mutex = .{},
     host_cache: ?monitor.HostInfo = null,
     agent_version: []const u8,
+    /// 上报给面板的版本：面板按 Host.Version 做 MCP 能力门槛
+    /// （requireAgentSupportsMCP 要求 >= v2.1.0），所以用一个满足门槛、
+    /// 同时保留真实 Zig 版本号的标识；自更新仍用 agent_version 与 Release 比较。
+    reported_version: []const u8,
 
     // GeoIP 状态（对齐 Go monitor/myip.go 的缓存/重试语义；由 geo_mutex 保护）
     geo_mutex: compat.Mutex = .{},
@@ -135,7 +139,15 @@ pub const Agent = struct {
     active_conn: ?*h2.Conn = null,
 
     pub fn init(alloc: std.mem.Allocator, cfg: Config, agent_version: []const u8) Agent {
-        var a = Agent{ .alloc = alloc, .cfg = cfg, .agent_version = agent_version };
+        // "2.1.0-zig-<ver>"：面板 semverParts 取前三段 2.1.0 即通过能力门槛；
+        // 后缀保留真实版本，便于面板上识别这是 Zig 重写版。
+        const reported = std.fmt.allocPrint(alloc, "2.1.0-zig-{s}", .{agent_version}) catch agent_version;
+        var a = Agent{
+            .alloc = alloc,
+            .cfg = cfg,
+            .agent_version = agent_version,
+            .reported_version = reported,
+        };
         a.applyConfigToCollector(&cfg);
         dns_mod.setServers(cfg.dns);
         return a;
@@ -212,7 +224,7 @@ pub const Agent = struct {
     /// 采集 Host 静态信息并更新缓存（返回的切片仍归 host_cache 所有）。
     fn refreshHostCache(self: *Agent) !void {
         const cfg = self.snapshotConfig();
-        var fresh = try monitor.collectHost(self.alloc, self.agent_version, cfg.gpu, cfg.hard_drive_partition_allowlist);
+        var fresh = try monitor.collectHost(self.alloc, self.reported_version, cfg.gpu, cfg.hard_drive_partition_allowlist);
         self.host_mutex.lock();
         if (self.host_cache) |*old| {
             monitor.freeHost(self.alloc, old);

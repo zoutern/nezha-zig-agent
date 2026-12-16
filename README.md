@@ -204,6 +204,8 @@ git push origin v0.2.1
 - 自更新只使用本仓库 GitHub Releases；`use_gitee_to_upgrade` / `use_atomgit_to_upgrade`
   仅为兼容 Go 配置字段保留，不再影响更新源。
 - `disable_auto_update` 默认 `false`（与 Go agent 一致）；如需关闭自动更新请显式设为 `true`。
+- 面板按 `Host.Version >= v2.1.0` 判断 agent 是否支持 MCP；Zig 版上报
+  `2.1.0-zig-<真实版本>` 以通过能力门槛，自更新仍按真实版本与 Release 比较。
 
 ## 验证记录
 

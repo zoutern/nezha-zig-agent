@@ -1309,7 +1309,15 @@ fn execRun(
                 n += 1;
             }
         }
-        if (n == 0) break;
+        if (n == 0) {
+            // 所有管道已 EOF：进程可能已退出但 WNOHANG 尚未回收到，
+            // 用阻塞 wait4 确保拿到真实退出码（否则 exit_code 残留 -1）。
+            if (!reaped and child_pid > 0) {
+                const wrb = linux.wait4(child_pid, &status, 0, null);
+                if (posix.errno(wrb) == .SUCCESS or posix.errno(wrb) == .CHILD) reaped = true;
+            }
+            break;
+        }
         const pn = linux.poll(&pfds, @intCast(n), 50);
         if (posix.errno(pn) != .SUCCESS or pn == 0) continue;
 
@@ -1526,4 +1534,15 @@ test "fsDelete non-recursive directory gives clear error and recursive counts co
     const r2 = fsDelete(alloc, "{\"path\":\"/tmp/mcp-zig-del-dir\",\"recursive\":true}");
     defer alloc.free(r2.data);
     try testing.expect(std.mem.indexOf(u8, r2.data, "\"deleted_count\":2") != null);
+}
+
+test "exec reports correct exit code for success and failure" {
+    compat.initForTests();
+    const alloc = std.testing.allocator;
+    const ok = exec(alloc, "{\"cmd\":\"/bin/sh\",\"args\":[\"-c\",\"exit 0\"]}");
+    defer alloc.free(ok.data);
+    try testing.expect(std.mem.indexOf(u8, ok.data, "\"exit_code\":0") != null);
+    const fail = exec(alloc, "{\"cmd\":\"/bin/sh\",\"args\":[\"-c\",\"exit 7\"]}");
+    defer alloc.free(fail.data);
+    try testing.expect(std.mem.indexOf(u8, fail.data, "\"exit_code\":7") != null);
 }
