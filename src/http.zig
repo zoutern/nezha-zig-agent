@@ -87,42 +87,77 @@ pub fn getRedirect(
     max_limit: usize,
     max_redirects: u32,
 ) Error!Response {
+    return getRedirectOpts(alloc, url, tls_insecure, timeout_ms, max_limit, max_redirects, .any);
+}
+
+pub const Family = enum { any, v4, v6 };
+
+pub fn getRedirectFamily(
+    alloc: std.mem.Allocator,
+    url: []const u8,
+    tls_insecure: bool,
+    timeout_ms: u32,
+    max_limit: usize,
+    max_redirects: u32,
+    family: Family,
+) Error!Response {
+    return getRedirectOpts(alloc, url, tls_insecure, timeout_ms, max_limit, max_redirects, family);
+}
+
+fn getRedirectOpts(
+    alloc: std.mem.Allocator,
+    url: []const u8,
+    tls_insecure: bool,
+    timeout_ms: u32,
+    max_limit: usize,
+    max_redirects: u32,
+    family: Family,
+) Error!Response {
+    var owned_url: ?[]u8 = null;
+    defer if (owned_url) |u| alloc.free(u);
     var current_url = url;
     var attempts: u32 = 0;
     while (true) {
-        const resp = try getOnce(alloc, current_url, tls_insecure, timeout_ms, max_limit);
+        var resp = try getOnce(alloc, current_url, tls_insecure, timeout_ms, max_limit, family);
         const redirectable = resp.status == 301 or resp.status == 302 or resp.status == 303 or
             resp.status == 307 or resp.status == 308;
         if (!redirectable or attempts >= max_redirects or resp.location.len == 0) return resp;
         // 跟随 Location（仅支持绝对地址；GitHub/Gitee 资产直链均为绝对地址）
         if (std.mem.startsWith(u8, resp.location, "http://") or std.mem.startsWith(u8, resp.location, "https://")) {
-            current_url = try alloc.dupe(u8, resp.location);
-            attempts += 1;
+            const next = try alloc.dupe(u8, resp.location);
             resp.deinit(alloc);
+            if (owned_url) |u| alloc.free(u);
+            owned_url = next;
+            current_url = next;
+            attempts += 1;
         } else {
             return resp;
         }
     }
 }
 
-fn getOnce(alloc: std.mem.Allocator, url: []const u8, tls_insecure: bool, timeout_ms: u32, max_limit: usize) Error!Response {
+fn getOnce(alloc: std.mem.Allocator, url: []const u8, tls_insecure: bool, timeout_ms: u32, max_limit: usize, family: Family) Error!Response {
     const parsed = parseUrl(url) catch return Error.InvalidUrl;
     const use_tls = std.mem.eql(u8, parsed.scheme, "https");
 
-    const stream = compat.tcpConnect(parsed.host, parsed.port) catch return Error.ConnectFailed;
+    const stream = switch (family) {
+        .any => compat.tcpConnectTimeout(parsed.host, parsed.port, timeout_ms),
+        .v4 => compat.tcpConnectTimeoutFamily(parsed.host, parsed.port, timeout_ms, false),
+        .v6 => compat.tcpConnectTimeoutFamily(parsed.host, parsed.port, timeout_ms, true),
+    } catch return Error.ConnectFailed;
     defer compat.close(stream.fd);
 
+    // 整体截止时间：connect 之后的握手/发送/读取都受 timeout_ms 约束
+    const deadline = compat.milliTimestamp() + @as(i64, timeout_ms);
+    {
+        // 套接字读写超时（TLS 与明文读取共用）
+        const tv = std.posix.timeval{ .sec = 1, .usec = 0 };
+        _ = std.os.linux.setsockopt(@intCast(stream.fd), std.os.linux.SOL.SOCKET, std.os.linux.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(std.posix.timeval));
+        _ = std.os.linux.setsockopt(@intCast(stream.fd), std.os.linux.SOL.SOCKET, std.os.linux.SO.SNDTIMEO, @ptrCast(&tv), @sizeOf(std.posix.timeval));
+    }
+
     var tls_wrap: ?*h2.TlsWrap = null;
-    defer if (tls_wrap) |w| {
-        w.client = undefined;
-        alloc.free(w.raw_read_buf);
-        alloc.free(w.raw_write_buf);
-        alloc.free(w.tls_read_buf);
-        alloc.free(w.tls_write_buf);
-        if (w.ca_lock) |l| alloc.destroy(l);
-        w.ca_bundle.deinit(std.heap.page_allocator);
-        alloc.destroy(w);
-    };
+    defer if (tls_wrap) |w| h2.destroyTlsWrap(alloc, w);
 
     if (use_tls) {
         const mode: h2.TlsMode = if (tls_insecure) .insecure else .verify;
@@ -149,28 +184,33 @@ fn getOnce(alloc: std.mem.Allocator, url: []const u8, tls_insecure: bool, timeou
 
     // 发送
     writeAllStream(stream.fd, tls_wrap, req.items) catch return Error.RequestFailed;
-    // 读超时兜底：每个 socket 读最多阻塞 30s（防服务端不关连接导致整体挂死）
-    {
-        const tv = std.posix.timeval{
-            .sec = @intCast(@divTrunc(@as(i64, timeout_ms), 1000) + 30),
-            .usec = 0,
-        };
-        _ = std.os.linux.setsockopt(@intCast(stream.fd), std.os.linux.SOL.SOCKET, std.os.linux.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(std.posix.timeval));
-    }
 
-    // 读取响应到 EOF
+    // 读取响应到 EOF（受整体 deadline 约束；读错误/超时不再当作正常 EOF）
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(alloc);
     if (tls_wrap) |w| {
-        _ = w.readAllTo(alloc, &body, max_limit) catch return Error.RequestFailed;
-    } else {
         var buf: [16384]u8 = undefined;
-        var total: usize = 0;
-        while (total < max_limit) {
-            const n = compat.read(stream.fd, &buf) catch break;
+        while (body.items.len < max_limit) {
+            if (compat.milliTimestamp() >= deadline) return Error.RequestFailed;
+            const n = w.readSome(&buf) catch return Error.RequestFailed;
             if (n == 0) break;
             body.appendSlice(alloc, buf[0..n]) catch return Error.OutOfMemory;
-            total += n;
+        }
+    } else {
+        var buf: [16384]u8 = undefined;
+        while (body.items.len < max_limit) {
+            if (compat.milliTimestamp() >= deadline) return Error.RequestFailed;
+            var pfd = [_]std.os.linux.pollfd{.{ .fd = @intCast(stream.fd), .events = std.os.linux.POLL.IN, .revents = 0 }};
+            const pn = std.os.linux.poll(&pfd, 1, 100);
+            switch (std.posix.errno(pn)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return Error.RequestFailed,
+            }
+            if (pn == 0) continue;
+            const n = compat.read(stream.fd, &buf) catch return Error.RequestFailed;
+            if (n == 0) break;
+            body.appendSlice(alloc, buf[0..n]) catch return Error.OutOfMemory;
         }
     }
 

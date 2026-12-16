@@ -61,11 +61,21 @@ const ServiceInfo = struct {
     workdir: []const u8,
 };
 
-fn buildServiceInfo(alloc: std.mem.Allocator, config_path: []const u8) !ServiceInfo {
+fn buildServiceInfo(alloc: std.mem.Allocator, config_path_in: []const u8) !ServiceInfo {
     const exe = std.process.executablePathAlloc(compat.io(), alloc) catch return error.NoExecutablePath;
     const name_full = std.fs.path.basename(exe);
+    // 未指定 -c 时使用可执行文件同目录的 config.yml（绝对路径，对齐 Go defaultConfigPath）
+    var config_path: []const u8 = config_path_in;
+    var is_default_path = false;
+    if (config_path.len == 0) {
+        const dir = std.fs.path.dirname(exe) orelse ".";
+        config_path = try std.fs.path.join(alloc, &.{ dir, "config.yml" });
+        is_default_path = true;
+    } else if (config_mod.resolveAbsolute(alloc, config_path)) |abs| {
+        config_path = abs;
+    } else |_| {}
     // 自定义配置路径时服务名加后缀（对齐 Go runService 的 MD5 后缀逻辑）
-    if (config_path.len > 0 and !std.mem.endsWith(u8, config_path, "config.yml")) {
+    if (!is_default_path and !std.mem.endsWith(u8, config_path, "config.yml")) {
         var digest: [16]u8 = undefined;
         std.crypto.hash.Md5.hash(config_path, &digest, .{});
         const digits = "0123456789abcdef";
@@ -299,9 +309,9 @@ pub fn editAgentConfig(alloc: std.mem.Allocator, config_path: []const u8) !void 
         }
     }
 
-    // 3. DNS
+    // 3. DNS（留空 = 清空自定义 DNS，对齐 Go edit）
     {
-        printOut("自定义 DNS（逗号分隔如 1.1.1.1:53,1.0.0.1:53，留空跳过）: ");
+        printOut("自定义 DNS（逗号分隔如 1.1.1.1:53,1.0.0.1:53，留空清除）: ");
         if (readLine(alloc)) |line| {
             defer alloc.free(line);
             const trimmed = std.mem.trim(u8, line, " \t\r");
@@ -314,6 +324,8 @@ pub fn editAgentConfig(alloc: std.mem.Allocator, config_path: []const u8) !void 
                     try list.append(alloc, try alloc.dupe(u8, s));
                 }
                 cfg.dns = try list.toOwnedSlice(alloc);
+            } else {
+                cfg.dns = &.{};
             }
         }
     }
@@ -339,6 +351,11 @@ pub fn editAgentConfig(alloc: std.mem.Allocator, config_path: []const u8) !void 
         if (readLine(alloc)) |line| {
             defer alloc.free(line);
             cfg.temperature = std.ascii.eqlIgnoreCase(std.mem.trim(u8, line, " \t\r"), "y");
+        }
+        printOut("是否开启调试模式？[y/N]: ");
+        if (readLine(alloc)) |line| {
+            defer alloc.free(line);
+            cfg.debug = std.ascii.eqlIgnoreCase(std.mem.trim(u8, line, " \t\r"), "y");
         }
     }
 

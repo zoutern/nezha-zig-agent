@@ -50,9 +50,11 @@ const ParseError = error{ OutOfMemory, InvalidConfig };
 /// file_path 为配置文件路径；分配的内存来自 alloc（进程生命周期）。
 pub fn load(alloc: std.mem.Allocator, file_path: []const u8) ParseError!Config {
     var cfg = Config{};
-    cfg.file_path = alloc.dupe(u8, file_path) catch return error.OutOfMemory;
+    // 相对路径（-c ./config.yml）解析为绝对路径，后续 Save/ApplyConfig 不再触发
+    // 绝对路径断言
+    cfg.file_path = resolveAbsolute(alloc, file_path) catch return error.OutOfMemory;
 
-    if (readFileAlloc(alloc, file_path)) |content| {
+    if (readFileAlloc(alloc, cfg.file_path)) |content| {
         defer alloc.free(content);
         try parseYamlInto(alloc, &cfg, content);
     }
@@ -66,7 +68,16 @@ pub fn load(alloc: std.mem.Allocator, file_path: []const u8) ParseError!Config {
 
     // 默认值（对齐 Go ValidateConfig；server/secret 的非空校验在 flag 覆盖后进行）
     validate(&cfg) catch return error.InvalidConfig;
+    if (cfg.uuid.len > 0 and !isValidUuid(cfg.uuid)) return error.InvalidConfig;
     return cfg;
+}
+
+/// 把路径转为绝对路径（已绝对则直接拷贝）。
+pub fn resolveAbsolute(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) return alloc.dupe(u8, path);
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try std.process.currentPath(compat.io(), &cwd_buf);
+    return std.fs.path.join(alloc, &.{ cwd_buf[0..n], path });
 }
 
 /// 对齐 Go ValidateConfig 的取值规整与校验（不含 server/secret/uuid 非空校验，
@@ -686,6 +697,27 @@ pub fn mergeJson(alloc: std.mem.Allocator, cfg: *Config, json_bytes: []const u8)
     defer parsed.deinit();
     const m = parsed.value;
 
+    // 列表字段显式为 null 时清空（Go json.Unmarshal 到 nil 切片语义）
+    const raw = std.json.parseFromSlice(std.json.Value, alloc, json_bytes, .{}) catch null;
+    defer if (raw) |r| r.deinit();
+    if (raw) |r| {
+        if (r.value == .object) {
+            const obj = r.value.object;
+            if (obj.get("dns")) |v| if (v == .null) {
+                cfg.dns = &.{};
+            };
+            if (obj.get("hard_drive_partition_allowlist")) |v| if (v == .null) {
+                cfg.hard_drive_partition_allowlist = &.{};
+            };
+            if (obj.get("custom_ip_api")) |v| if (v == .null) {
+                cfg.custom_ip_api = &.{};
+            };
+            if (obj.get("nic_allowlist")) |v| if (v == .null) {
+                cfg.nic_allowlist = &.{};
+            };
+        }
+    }
+
     var touched = false;
     if (m.debug) |v| {
         cfg.debug = v;
@@ -911,12 +943,26 @@ pub fn save(alloc: std.mem.Allocator, cfg: *Config) !void {
 
     // 错误必须上抛：ApplyConfig 的 save-first 语义依赖"落盘失败就不换配置"，
     // 这里静默吞掉写入错误会让 agent 内存配置与磁盘配置分叉。
-    const file = try std.Io.Dir.createFileAbsolute(compat.io(), cfg.file_path, .{ .truncate = true });
-    defer file.close(compat.io());
-    // client_secret 在文件里：对齐 Go Save()，收紧到 0600。
-    try file.setPermissions(compat.io(), std.Io.File.Permissions.fromMode(0o600));
-    try file.writePositionalAll(compat.io(), out.items, 0);
-    try file.sync(compat.io());
+    // 用相对/绝对均可的 cwd 操作，并先写临时文件再原子替换，避免写一半崩溃损坏配置。
+    const io = compat.io();
+    if (std.fs.path.dirname(cfg.file_path)) |dir_path| {
+        if (dir_path.len > 0) std.Io.Dir.createDirPath(.cwd(), io, dir_path) catch {};
+    }
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.tmp.{d}", .{ cfg.file_path, std.os.linux.getpid() }) catch return error.OutOfMemory;
+    {
+        const file = try std.Io.Dir.createFile(.cwd(), io, tmp_path, .{ .truncate = true });
+        errdefer std.Io.Dir.deleteFile(.cwd(), io, tmp_path) catch {};
+        defer file.close(io);
+        // client_secret 在文件里：对齐 Go Save()，收紧到 0600。
+        try file.setPermissions(io, std.Io.File.Permissions.fromMode(0o600));
+        try file.writePositionalAll(io, out.items, 0);
+        try file.sync(io);
+    }
+    std.Io.Dir.rename(.cwd(), tmp_path, .cwd(), cfg.file_path, io) catch |err| {
+        std.Io.Dir.deleteFile(.cwd(), io, tmp_path) catch {};
+        return err;
+    };
 }
 
 fn appendQuoted(alloc: std.mem.Allocator, w: *std.ArrayList(u8), s: []const u8) !void {
@@ -938,7 +984,7 @@ fn appendQuoted(alloc: std.mem.Allocator, w: *std.ArrayList(u8), s: []const u8) 
 // 工具
 
 fn readFileAlloc(alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
-    const file = std.Io.Dir.openFileAbsolute(compat.io(), path, .{}) catch return null;
+    const file = std.Io.Dir.openFile(.cwd(), compat.io(), path, .{}) catch return null;
     defer file.close(compat.io());
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);

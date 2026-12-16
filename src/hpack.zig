@@ -19,8 +19,6 @@ pub const DecodeError = error{
 
 const SymCode = struct { code: u32, sym: u8 };
 
-
-
 /// 编译期按码长分桶的霍夫曼解码表（不含 EOS）。
 const huffman_bucket_data: [256]SymCode = blk: {
     @setEvalBranchQuota(200000);
@@ -151,8 +149,9 @@ pub const DynamicTable = struct {
     }
 
     fn evict(self: *DynamicTable) void {
+        // entries[0] 是最新条目，entries[len-1] 是最旧条目；超限时淘汰最旧。
         while (self.current_size > self.max_size and self.entries.items.len > 0) {
-            const oldest = self.entries.orderedRemove(0);
+            const oldest = self.entries.pop() orelse break;
             self.current_size -= entrySize(oldest.name, oldest.value);
             self.alloc.free(oldest.name);
             self.alloc.free(oldest.value);
@@ -355,4 +354,21 @@ test "dynamic table insert and lookup" {
     // 动态表索引 62
     const h = try dyn.lookup(62);
     try testing.expectEqualStrings("x-custom", h.name);
+}
+
+test "dynamic table evicts oldest entry when over max size" {
+    const alloc = testing.allocator;
+    var dyn = DynamicTable.init(alloc);
+    defer dyn.deinit();
+    // 每条 entrySize = name.len + value.len + 32；设置上限只够 2 条
+    dyn.setMaxSize(2 * (1 + 1 + 32));
+    try dyn.insert("a", "1");
+    try dyn.insert("b", "2");
+    try dyn.insert("c", "3");
+    // 最旧的 "a" 被淘汰，最新的 "c" 在索引 62，最旧仍在索引 63
+    const newest = try dyn.lookup(62);
+    try testing.expectEqualStrings("c", newest.name);
+    const older = try dyn.lookup(63);
+    try testing.expectEqualStrings("b", older.name);
+    try testing.expectError(DecodeError.InvalidIndex, dyn.lookup(64));
 }

@@ -49,7 +49,9 @@ fn extractIp(body: []const u8, is_v6: bool) ?[]const u8 {
 /// 依次尝试各端点获取出口 IP；is_v6=true 时要求返回 IPv6。
 pub fn fetchIp(alloc: std.mem.Allocator, is_v6: bool, server_list: []const []const u8) ?[]u8 {
     for (server_list) |url| {
-        const resp = http.getRedirect(alloc, url, true, 20_000, http.max_body, 3) catch continue;
+        // 对齐 Go agent：GeoIP 客户端校验证书；v4/v6 端点分别只走对应地址族
+        const family: http.Family = if (is_v6) .v6 else .v4;
+        const resp = http.getRedirectFamily(alloc, url, false, 20_000, http.max_body, 3, family) catch continue;
         defer resp.deinit(alloc);
         if (resp.status < 200 or resp.status > 399) continue;
         if (extractIp(resp.body, is_v6)) |ip| {

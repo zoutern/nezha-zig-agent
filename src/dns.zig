@@ -353,7 +353,7 @@ fn queryServer(srv: Server, host: []const u8, port: u16, out: *AddressList) bool
             }
         }
 
-        if (out.len > before) return true;
+        // 等 A 与 AAAA 两个响应都到齐（或超时）再返回，避免只拿到一个地址族就丢另一半
         if (got_a and got_aaaa) break;
     }
     return out.len > before;
@@ -369,11 +369,18 @@ test "encodeQuery builds A query" {
         0x12, 0x34, // id
         0x01, 0x00, // flags: RD
         0x00, 0x01, // qd
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        7,    'e',  'x',  'a',  'm',  'p',  'l',  'e',
-        3,    'c',  'o',  'm',
-        0,
-        0x00, 0x01, 0x00, 0x01,
+        0x00, 0x00,
+        0x00, 0x00,
+        0x00, 0x00,
+        7,    'e',
+        'x',  'a',
+        'm',  'p',
+        'l',  'e',
+        3,    'c',
+        'o',  'm',
+        0,    0x00,
+        0x01, 0x00,
+        0x01,
     }, buf[0..n]);
 }
 
@@ -614,4 +621,109 @@ test "resolve queries custom UDP DNS server" {
     try testing.expect(out.len >= 1);
     try testing.expectEqual(@as(u16, 8443), out.items[0].ip4.port);
     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, &out.items[0].ip4.bytes);
+}
+
+test "queryServer waits for both A and AAAA responses" {
+    // 服务器同时应答 A 与 AAAA，验证 resolve 收集两个地址族
+    const DualServer = struct {
+        fd: posix.fd_t,
+        fn run(self: *@This()) void {
+            var rounds: usize = 0;
+            while (rounds < 2) : (rounds += 1) {
+                var pfd = [_]linux.pollfd{.{ .fd = @intCast(self.fd), .events = linux.POLL.IN, .revents = 0 }};
+                const pn = linux.poll(&pfd, 1, 1000);
+                if (posix.errno(pn) != .SUCCESS or pn == 0) return;
+                var src: linux.sockaddr.storage = undefined;
+                var src_len: posix.socklen_t = @sizeOf(linux.sockaddr.storage);
+                var qbuf: [512]u8 = undefined;
+                const rrc = linux.recvfrom(@intCast(self.fd), &qbuf, qbuf.len, 0, @ptrCast(&src), &src_len);
+                if (posix.errno(rrc) != .SUCCESS) return;
+                const qlen: usize = @intCast(rrc);
+                if (qlen < 12) continue;
+                var off: usize = 12;
+                while (off < qlen and qbuf[off] != 0) off += 1 + qbuf[off];
+                if (off + 5 > qlen) continue;
+                off += 1;
+                const qtype: u16 = (@as(u16, qbuf[off]) << 8) | qbuf[off + 1];
+                off += 4;
+                var resp: [512]u8 = undefined;
+                @memcpy(resp[0..off], qbuf[0..off]);
+                resp[2] = 0x81;
+                resp[3] = 0x80;
+                resp[4] = 0;
+                resp[5] = 1;
+                resp[6] = 0;
+                resp[7] = 1;
+                resp[8] = 0;
+                resp[9] = 0;
+                resp[10] = 0;
+                resp[11] = 0;
+                var w = off;
+                resp[w] = 0xc0;
+                resp[w + 1] = 0x0c;
+                w += 2;
+                if (qtype == 28) {
+                    resp[w..][0..2].* = .{ 0, 28 };
+                    w += 2;
+                    resp[w..][0..2].* = .{ 0, 1 };
+                    w += 2;
+                    resp[w..][0..4].* = .{ 0, 0, 0, 60 };
+                    w += 4;
+                    resp[w..][0..2].* = .{ 0, 16 };
+                    w += 2;
+                    const v6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+                    @memcpy(resp[w .. w + 16], &v6);
+                    w += 16;
+                } else {
+                    resp[w..][0..2].* = .{ 0, 1 };
+                    w += 2;
+                    resp[w..][0..2].* = .{ 0, 1 };
+                    w += 2;
+                    resp[w..][0..4].* = .{ 0, 0, 0, 60 };
+                    w += 4;
+                    resp[w..][0..2].* = .{ 0, 4 };
+                    w += 2;
+                    const v4 = [_]u8{ 1, 2, 3, 4 };
+                    @memcpy(resp[w .. w + 4], &v4);
+                    w += 4;
+                }
+                _ = linux.sendto(@intCast(self.fd), &resp, w, 0, @ptrCast(&src), src_len);
+            }
+        }
+    };
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    try testing.expectEqual(posix.E.SUCCESS, posix.errno(rc));
+    const fd: posix.fd_t = @intCast(rc);
+    defer _ = linux.close(@intCast(fd));
+    const loopback = [_]u8{ 127, 0, 0, 1 };
+    var addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = std.mem.readInt(u32, &loopback, .little),
+        .zero = @splat(0),
+    };
+    try testing.expectEqual(posix.E.SUCCESS, posix.errno(linux.bind(@intCast(fd), @ptrCast(&addr), @sizeOf(posix.sockaddr.in))));
+    var bound: posix.sockaddr.in = undefined;
+    var bound_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try testing.expectEqual(posix.E.SUCCESS, posix.errno(linux.getsockname(@intCast(fd), @ptrCast(&bound), &bound_len)));
+    const port = std.mem.nativeToBig(u16, bound.port);
+    var srv = DualServer{ .fd = fd };
+    const th = try std.Thread.spawn(.{}, DualServer.run, .{&srv});
+    defer th.join();
+    const entry = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{port});
+    defer testing.allocator.free(entry);
+    const entries = [_][]const u8{entry};
+    setServers(&entries);
+    defer setServers(&.{});
+
+    const out = try resolve("dual.test", 443);
+    var has_v4 = false;
+    var has_v6 = false;
+    for (out.slice()) |ip| {
+        switch (ip) {
+            .ip4 => has_v4 = true,
+            .ip6 => has_v6 = true,
+        }
+    }
+    try testing.expect(has_v4 and has_v6);
 }

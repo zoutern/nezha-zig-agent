@@ -1,6 +1,8 @@
 //! Linux PTY：fork + setsid + TIOCSCTTY + exec shell。
 //! argv/envp 等字符串全部在 fork 前构建；fork 后子进程只做 syscall，
 //! 父子各持一份 COW 内存副本，父进程可随即释放。
+//! 主端以 O_NONBLOCK 打开，读写都走 poll + stop 标志轮询，保证会话关闭时
+//! 阻塞中的读写能被及时打断（对齐 Go 的 interruptibleTransferFile）。
 //! ioctl 常量取 x86_64/arm64 通用值（mips/ppc 等特殊架构暂不支持）。
 
 const std = @import("std");
@@ -23,7 +25,7 @@ const env_overrides = [_][2][]const u8{
     .{ "TERM_PROGRAM", "Nezha" },
 };
 
-pub const Error = error{ PtyUnavailable, ForkFailed, OutOfMemory, Unexpected };
+pub const Error = error{ PtyUnavailable, ForkFailed, OutOfMemory, Unexpected, Stopped };
 
 /// kernel struct winsize（ws_col, ws_row, ws_xpixel, ws_ypixel）
 const WinSize = extern struct {
@@ -32,6 +34,11 @@ const WinSize = extern struct {
     xpixel: u16,
     ypixel: u16,
 };
+
+fn stopped(stop: ?*const std.atomic.Value(bool)) bool {
+    if (stop) |s| return s.load(.acquire);
+    return false;
+}
 
 pub const Pty = struct {
     master: posix.fd_t,
@@ -82,9 +89,8 @@ pub const Pty = struct {
         _ = &arena_state;
 
         const master = blk: {
-            // O_RDWR | O_NOCTTY(0x100) | O_CLOEXEC(0x80000)
-            // 注：ACCMODE 字段与类型同名，匿名初始化在 0.16 中报错，改用 bitcast
-            const flags: linux.O = @bitCast(@as(u32, 0o2 | 0o400 | 0o2000000));
+            // O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK
+            const flags: linux.O = @bitCast(@as(u32, 0o2 | 0o400 | 0o2000000 | 0o4000));
             const rc = linux.openat(posix.AT.FDCWD, "/dev/ptmx", flags, 0);
             break :blk switch (posix.errno(rc)) {
                 .SUCCESS => @as(posix.fd_t, @intCast(rc)),
@@ -123,7 +129,6 @@ pub const Pty = struct {
         const pid_fork = linux.fork();
         switch (posix.errno(pid_fork)) {
             .SUCCESS => {},
-            .PERM, .AGAIN, .NOMEM => return Error.ForkFailed,
             else => return Error.ForkFailed,
         }
         const child = pid_fork == 0;
@@ -167,38 +172,65 @@ pub const Pty = struct {
         envp_buf[n] = null;
 
         for (shells) |sh| {
-            var argv_buf = [_:null]?[*:0]const u8{sh.ptr, null};
+            var argv_buf = [_:null]?[*:0]const u8{ sh.ptr, null };
             _ = linux.execve(sh.ptr, &argv_buf, &envp_buf);
         }
         linux.exit(127);
     }
 
-    pub fn read(self: *Pty, buf: []u8) !usize {
-        return compat.read(self.master, buf) catch |err| switch (err) {
-            error.InputOutput => error.ChildExited,
-            else => err,
-        };
-    }
-
-    /// 带超时的读取（毫秒）。返回 0 表示超时无数据。
-    pub fn readWithTimeout(self: *Pty, buf: []u8, timeout_ms: i32) !usize {
-        var fds = [_]linux.pollfd{.{ .fd = @intCast(self.master), .events = linux.POLL.IN, .revents = 0 }};
-        const n = linux.poll(&fds, 1, timeout_ms);
-        switch (posix.errno(n)) {
-            .SUCCESS => {},
-            .INTR => return 0,
-            else => |e| return posix.unexpectedErrno(e),
+    fn waitReadable(self: *Pty) bool {
+        var pfd = [_]linux.pollfd{.{ .fd = @intCast(self.master), .events = linux.POLL.IN, .revents = 0 }};
+        const pn = linux.poll(&pfd, 1, 200);
+        switch (posix.errno(pn)) {
+            .SUCCESS => return pn > 0,
+            .INTR => return false,
+            else => return false,
         }
-        if (n == 0) return 0;
-        return self.read(buf);
     }
 
-    pub fn writeAll(self: *Pty, bytes: []const u8) !void {
+    fn waitWritable(self: *Pty) bool {
+        var pfd = [_]linux.pollfd{.{ .fd = @intCast(self.master), .events = linux.POLL.OUT, .revents = 0 }};
+        const pn = linux.poll(&pfd, 1, 200);
+        switch (posix.errno(pn)) {
+            .SUCCESS => return pn > 0,
+            .INTR => return false,
+            else => return false,
+        }
+    }
+
+    /// 读取主端数据；主端已设 O_NONBLOCK，poll 轮询 stop 标志，最多 200ms 响应停止。
+    pub fn read(self: *Pty, buf: []u8, stop: ?*const std.atomic.Value(bool)) !usize {
+        while (true) {
+            if (stopped(stop)) return Error.Stopped;
+            if (!self.waitReadable()) continue;
+            if (stopped(stop)) return Error.Stopped;
+            const rc = linux.read(@intCast(self.master), buf.ptr, buf.len);
+            switch (posix.errno(rc)) {
+                .SUCCESS => return @intCast(rc),
+                .AGAIN, .INTR => continue,
+                .IO => return error.ChildExited,
+                else => |e| return posix.unexpectedErrno(e),
+            }
+        }
+    }
+
+    pub fn writeAll(self: *Pty, bytes: []const u8, stop: ?*const std.atomic.Value(bool)) !void {
         var off: usize = 0;
         while (off < bytes.len) {
-            const n = try compat.write(self.master, bytes[off..]);
-            if (n == 0) return Error.Unexpected;
-            off += n;
+            if (stopped(stop)) return Error.Stopped;
+            if (!self.waitWritable()) continue;
+            if (stopped(stop)) return Error.Stopped;
+            const rc = linux.write(@intCast(self.master), bytes[off..].ptr, bytes.len - off);
+            switch (posix.errno(rc)) {
+                .SUCCESS => {
+                    const n: usize = @intCast(rc);
+                    if (n == 0) return Error.Unexpected;
+                    off += n;
+                },
+                .AGAIN, .INTR => continue,
+                .IO => return error.ChildExited,
+                else => |e| return posix.unexpectedErrno(e),
+            }
         }
     }
 
@@ -235,13 +267,13 @@ test "pty start and exec echo via shell" {
     // fork 参数的 arena 故意不释放，用 page_allocator 避免测试泄漏检查
     var pty = try Pty.start(std.heap.page_allocator);
     defer pty.close();
-    try pty.writeAll("echo pty-ok\n");
+    try pty.writeAll("echo pty-ok\n", null);
     var acc: std.ArrayList(u8) = .empty;
     defer acc.deinit(std.heap.page_allocator);
     var found = false;
     for (0..30) |_| {
         var buf: [256]u8 = undefined;
-        const n = pty.readWithTimeout(&buf, 200) catch break;
+        const n = pty.read(&buf, null) catch break;
         if (n == 0) continue;
         acc.appendSlice(std.heap.page_allocator, buf[0..n]) catch break;
         if (std.mem.indexOf(u8, acc.items, "pty-ok") != null) {

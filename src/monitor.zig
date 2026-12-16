@@ -172,7 +172,8 @@ pub fn collectHost(alloc: std.mem.Allocator, agent_version: []const u8, want_gpu
     var scratch: [8192]u8 = undefined;
 
     const uts = std.posix.uname();
-    info.arch = try alloc.dupe(u8, mapArch(std.mem.sliceTo(&uts.machine, 0)));
+    // 对齐 Go host.Info：直接上报内核架构名（x86_64 / aarch64 等），不做 amd64 映射
+    info.arch = try alloc.dupe(u8, std.mem.sliceTo(&uts.machine, 0));
 
     // platform / platform_version：/etc/os-release（对齐 Go agent 的 gopsutil 行为），
     // 读取失败回退 "linux" + 内核版本
@@ -202,26 +203,62 @@ pub fn collectHost(alloc: std.mem.Allocator, agent_version: []const u8, want_gpu
         }
     }
 
-    // CPU 型号去重收集
-    if (readSmallFile("/proc/cpuinfo", &scratch)) |data| {
-        var models: std.ArrayList([]const u8) = .empty;
-        errdefer models.deinit(alloc);
-        var it = std.mem.splitScalar(u8, data, '\n');
-        var last: []const u8 = "";
-        while (it.next()) |line| {
-            if (std.mem.startsWith(u8, line, "model name")) {
-                const sep = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-                const model = std.mem.trim(u8, line[sep + 1 ..], " \t");
-                if (model.len == 0 or std.mem.eql(u8, model, last)) continue;
-                last = model;
-                try models.append(alloc, try alloc.dupe(u8, model));
-            }
-        }
-        info.cpu = try models.toOwnedSlice(alloc);
-    }
-
     const virt = detectVirtualization(&scratch);
     info.virtualization = try alloc.dupe(u8, virt);
+
+    // CPU 型号：对齐 Go cpu.GetHost —— 格式 "%s %d %s Core"，
+    // count = 该型号逻辑 CPU 数 × 每颗物理 CPU 的 cores。
+    if (readSmallFile("/proc/cpuinfo", &scratch)) |data| {
+        const CpuModel = struct { name: []const u8, logical: u64, cores_per: u64 };
+        var models: std.ArrayList(CpuModel) = .empty;
+        defer models.deinit(alloc);
+        var cur_name: []const u8 = "";
+        var cur_cores: u64 = 1;
+        var it = std.mem.splitScalar(u8, data, '\n');
+        var block_model: []const u8 = "";
+        var block_cores: u64 = 1;
+        while (it.next()) |line| {
+            if (line.len == 0) {
+                // 一个 processor 块结束
+                if (block_model.len > 0) {
+                    var found = false;
+                    for (models.items) |*m| {
+                        if (std.mem.eql(u8, m.name, block_model)) {
+                            m.logical += 1;
+                            m.cores_per = block_cores;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        models.append(alloc, .{ .name = block_model, .logical = 1, .cores_per = block_cores }) catch {};
+                    }
+                }
+                block_model = "";
+                block_cores = 1;
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "model name")) {
+                const sep = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                block_model = std.mem.trim(u8, line[sep + 1 ..], " \t");
+            } else if (std.mem.startsWith(u8, line, "cpu cores")) {
+                const sep = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                const v = std.mem.trim(u8, line[sep + 1 ..], " \t");
+                block_cores = std.fmt.parseInt(u64, v, 10) catch 1;
+            }
+        }
+        _ = &cur_name;
+        _ = &cur_cores;
+        var out_models: std.ArrayList([]const u8) = .empty;
+        errdefer out_models.deinit(alloc);
+        const cpu_type: []const u8 = if (info.virtualization.len > 0) "Virtual" else "Physical";
+        for (models.items) |m| {
+            const count = m.logical * (if (m.cores_per > 0) m.cores_per else 1);
+            const text = std.fmt.allocPrint(alloc, "{s} {d} {s} Core", .{ m.name, count, cpu_type }) catch continue;
+            out_models.append(alloc, text) catch alloc.free(text);
+        }
+        info.cpu = try out_models.toOwnedSlice(alloc);
+    }
 
     if (want_gpu) {
         const gpu_info = sensors.collectGpu(alloc);
@@ -251,8 +288,8 @@ pub fn freeHost(alloc: std.mem.Allocator, info: *HostInfo) void {
 
 /// Go agent 的 expectDiskFsTypes
 const expect_disk_fs_types = [_][]const u8{
-    "apfs", "ext4", "ext3", "ext2", "f2fs", "reiserfs", "jfs", "bcachefs", "btrfs",
-    "fuseblk", "zfs", "simfs", "ntfs", "fat32", "exfat", "xfs", "fuse.rclone",
+    "apfs",    "ext4", "ext3",  "ext2", "f2fs",  "reiserfs", "jfs", "bcachefs",    "btrfs",
+    "fuseblk", "zfs",  "simfs", "ntfs", "fat32", "exfat",    "xfs", "fuse.rclone",
 };
 
 pub const DiskPartition = struct {
@@ -468,15 +505,54 @@ fn readNetCounters(buf: []u8, allowlist: []const config_mod.NicEntry) ?NetCounte
     return out;
 }
 
-fn countProcNet(path: [*:0]const u8, buf: []u8) u64 {
-    const data = readSmallFile(path, buf) orelse return 0;
+/// 流式统计 /proc/net/{tcp,tcp6,udp,udp6} 的连接数：不把整个文件读进固定
+/// 栈缓冲，连接多的机器不会截断少报。
+fn countProcNet(path: [*:0]const u8, _: []u8) u64 {
+    const fd = compat.openRead(path) catch return 0;
+    defer compat.close(fd);
     var count: u64 = 0;
-    var it = std.mem.splitScalar(u8, data, '\n');
-    var line_no: usize = 0;
-    while (it.next()) |line| : (line_no += 1) {
-        if (line_no < 1) continue; // 表头
-        if (line.len == 0) continue;
-        count += 1;
+    var buf: [8192]u8 = undefined;
+    var first_line = true;
+    var line_has_data = false;
+    while (true) {
+        const n = compat.read(fd, &buf) catch break;
+        if (n == 0) {
+            if (line_has_data and !first_line) count += 1;
+            break;
+        }
+        for (buf[0..n]) |c| {
+            if (c == '\n') {
+                if (first_line) {
+                    first_line = false;
+                } else if (line_has_data) {
+                    count += 1;
+                }
+                line_has_data = false;
+            } else {
+                line_has_data = true;
+            }
+        }
+    }
+    return count;
+}
+
+/// 统计 /proc 下的数字目录（PID）数量，对齐 Go process.Pids()。
+fn countProcesses() u64 {
+    const io = compat.io();
+    var dir = std.Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var count: u64 = 0;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.name.len == 0) continue;
+        var all_digits = true;
+        for (entry.name) |c| {
+            if (c < '0' or c > '9') {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits) count += 1;
     }
     return count;
 }
@@ -489,6 +565,7 @@ pub const Collector = struct {
     has_prev: bool = false,
     prev_cpu: CpuTimes = .{},
     prev_net: NetCounters = .{},
+    prev_net_ms: i64 = 0,
     /// 静态总量缓存（每 60s 刷新一次 disk）
     disk_total: u64 = 0,
     disk_used: u64 = 0,
@@ -542,15 +619,22 @@ pub const Collector = struct {
         }
         s.disk_used = self.disk_used;
 
-        // 网络
+        // 网络：速率 = 字节差 / 采样间隔秒数（对齐 Go TrackNetworkSpeed）
         if (readNetCounters(&buf, self.nic_allowlist)) |cur| {
-            if (self.has_prev) {
-                s.net_in_speed = cur.in_bytes -| self.prev_net.in_bytes;
-                s.net_out_speed = cur.out_bytes -| self.prev_net.out_bytes;
+            const now_ms = compat.milliTimestamp();
+            if (self.has_prev and self.prev_net_ms > 0) {
+                const elapsed_ms = now_ms - self.prev_net_ms;
+                if (elapsed_ms > 0) {
+                    const in_diff = cur.in_bytes -| self.prev_net.in_bytes;
+                    const out_diff = cur.out_bytes -| self.prev_net.out_bytes;
+                    s.net_in_speed = @as(u64, @intCast(in_diff)) * 1000 / @as(u64, @intCast(elapsed_ms));
+                    s.net_out_speed = @as(u64, @intCast(out_diff)) * 1000 / @as(u64, @intCast(elapsed_ms));
+                }
             }
             s.net_in_transfer = cur.in_bytes;
             s.net_out_transfer = cur.out_bytes;
             self.prev_net = cur;
+            self.prev_net_ms = now_ms;
         }
 
         // load
@@ -559,13 +643,12 @@ pub const Collector = struct {
             if (it.next()) |t| s.load1 = std.fmt.parseFloat(f64, t) catch 0;
             if (it.next()) |t| s.load5 = std.fmt.parseFloat(f64, t) catch 0;
             if (it.next()) |t| s.load15 = std.fmt.parseFloat(f64, t) catch 0;
-            if (it.next()) |procs| {
-                // "1/345" -> 345
-                if (std.mem.indexOfScalar(u8, procs, '/')) |slash| {
-                    s.process_count = std.fmt.parseInt(u64, procs[slash + 1 ..], 10) catch 0;
-                }
-            }
-            if (self.skip_procs_count) s.process_count = 0;
+        }
+        if (self.skip_procs_count) {
+            s.process_count = 0;
+        } else {
+            // 进程数：统计 /proc 下数字 PID 目录（Go process.Pids() 同款）
+            s.process_count = countProcesses();
         }
 
         // 连接数（未启用跳过选项时）

@@ -33,11 +33,16 @@ pub const Semver = struct {
     major: u32 = 0,
     minor: u32 = 0,
     patch: u32 = 0,
+    /// 预发布标识非空（如 -beta.1）：semver 语义下预发布版本低于同 x.y.z 正式版
+    prerelease: bool = false,
 
     pub fn less(a: Semver, b: Semver) bool {
         if (a.major != b.major) return a.major < b.major;
         if (a.minor != b.minor) return a.minor < b.minor;
-        return a.patch < b.patch;
+        if (a.patch != b.patch) return a.patch < b.patch;
+        // 同为 x.y.z：预发布 < 正式版
+        if (a.prerelease != b.prerelease) return a.prerelease;
+        return false;
     }
 };
 
@@ -52,11 +57,14 @@ pub fn parseSemver(s: []const u8) ?Semver {
     var end: usize = 0;
     while (end < rest.len and (std.ascii.isDigit(rest[end]) or rest[end] == '.')) end += 1;
     rest = rest[0..end];
+    // 预发布后缀：紧跟在 x.y.z 之后的 '-'（如 0.20.5-beta.1）
+    const tail = s[start + end ..];
     var it = std.mem.splitScalar(u8, rest, '.');
     var v = Semver{};
     v.major = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
     v.minor = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
     v.patch = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+    if (tail.len > 0 and tail[0] == '-') v.prerelease = true;
     return v;
 }
 
@@ -161,8 +169,25 @@ pub fn checkAndApply(
     alloc: std.mem.Allocator,
     current_version: []const u8,
 ) CheckResult {
+    return checkAndApplyOpts(alloc, current_version, false);
+}
+
+/// 启动时检查（useLocalVersion=true）：先核对磁盘上可执行文件的 `-v` 版本与当前
+/// 进程版本是否一致；不一致说明二进制已被替换，退出让服务管理器重启后重新检查。
+pub fn checkAndApplyStartup(
+    alloc: std.mem.Allocator,
+    current_version: []const u8,
+) CheckResult {
+    return checkAndApplyOpts(alloc, current_version, true);
+}
+
+fn checkAndApplyOpts(
+    alloc: std.mem.Allocator,
+    current_version: []const u8,
+    verify_local: bool,
+) CheckResult {
     var res = CheckResult{};
-    checkAndApplyInner(alloc, current_version, &res) catch |err| {
+    checkAndApplyInner(alloc, current_version, verify_local, &res) catch |err| {
         const msg = std.fmt.bufPrint(&res.message, "更新失败: {s}", .{@errorName(err)}) catch "update failed";
         res.message_len = msg.len;
         logger.log("{s}", .{msg});
@@ -170,9 +195,30 @@ pub fn checkAndApply(
     return res;
 }
 
+/// 运行 `<exe> -v` 并解析最后一段版本号（对齐 Go doSelfUpdate 的本地版本核对）。
+fn localExecutableVersion(alloc: std.mem.Allocator, exe_path: []const u8) ?[]u8 {
+    var child = std.process.spawn(compat.io(), .{
+        .argv = &.{ exe_path, "-v" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    }) catch return null;
+    defer child.kill(compat.io());
+    const out = child.stdout orelse return null;
+    var buf: [256]u8 = undefined;
+    const n = out.readPositionalAll(compat.io(), &buf, 0) catch return null;
+    _ = child.wait(compat.io()) catch {};
+    var it = std.mem.tokenizeAny(u8, buf[0..n], " \t\r\n");
+    var last: []const u8 = "";
+    while (it.next()) |tok| last = tok;
+    if (last.len == 0) return null;
+    return alloc.dupe(u8, last) catch null;
+}
+
 fn checkAndApplyInner(
     alloc: std.mem.Allocator,
     current_version: []const u8,
+    verify_local: bool,
     res: *CheckResult,
 ) !void {
     const cur = parseSemver(current_version) orelse {
@@ -184,6 +230,19 @@ fn checkAndApplyInner(
 
     // stat 文件协调：存在则等待其他实例完成更新；成功创建后必须在返回前删除
     const exe_path = try std.process.executablePathAlloc(compat.io(), alloc);
+
+    if (verify_local) {
+        if (localExecutableVersion(alloc, exe_path)) |disk_ver| {
+            defer alloc.free(disk_ver);
+            if (parseSemver(disk_ver)) |dv| {
+                if (dv.major != cur.major or dv.minor != cur.minor or dv.patch != cur.patch or dv.prerelease != cur.prerelease) {
+                    logger.log("executable version differs from current version, exiting to re-check update...", .{});
+                    res.exit = true;
+                    return;
+                }
+            }
+        }
+    }
     const stat = try acquireStatFile(alloc, exe_path);
     defer if (stat.path.len > 0) std.Io.Dir.deleteFileAbsolute(compat.io(), stat.path) catch {};
     if (stat.waited) {

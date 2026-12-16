@@ -43,7 +43,8 @@ fn collectHwmon(alloc: std.mem.Allocator, out: *std.ArrayList(SensorTemperature)
     defer hwmon_dir.close(io);
     var it = hwmon_dir.iterate();
     while (it.next(io) catch null) |entry| {
-        if (entry.kind != .directory) continue;
+        // /sys/class/hwmon/hwmonN 是符号链接（指向设备目录），不能只认 .directory
+        if (entry.kind != .directory and entry.kind != .sym_link) continue;
         var path_buf: [256]u8 = undefined;
         const chip_name = readSysFile(alloc, std.fmt.bufPrint(&path_buf, "/sys/class/hwmon/{s}/name", .{entry.name}) catch continue);
         defer if (chip_name) |c| alloc.free(c);
@@ -116,9 +117,29 @@ fn readSysFile(alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
 pub const GpuVendor = enum { none, nvidia, amd };
 
 pub fn detectVendor() GpuVendor {
-    if (executableExists("/usr/bin/nvidia-smi")) return .nvidia;
-    if (executableExists("/usr/bin/rocm-smi") or executableExists("/opt/rocm/bin/rocm-smi")) return .amd;
+    if (findExecutable("nvidia-smi", "/usr/bin/nvidia-smi")) |_| return .nvidia;
+    if (findExecutable("rocm-smi", "/usr/bin/rocm-smi")) |_| return .amd;
+    if (findExecutable("rocm-smi", "/opt/rocm/bin/rocm-smi")) |_| return .amd;
     return .none;
+}
+
+/// 在 PATH 中查找可执行文件；找不到时回退给定的绝对路径（对齐 Go exec.LookPath）。
+fn findExecutable(name: []const u8, fallback: []const u8) ?[]const u8 {
+    var env_map = compat.environMap(std.heap.page_allocator) catch null;
+    if (env_map) |*em| {
+        defer em.deinit();
+        if (em.get("PATH")) |path_env| {
+            var it = std.mem.splitScalar(u8, path_env, ':');
+            while (it.next()) |dir| {
+                if (dir.len == 0) continue;
+                var buf: [512]u8 = undefined;
+                const candidate = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name }) catch continue;
+                if (executableExists(candidate)) return name;
+            }
+        }
+    }
+    if (executableExists(fallback)) return fallback;
+    return null;
 }
 
 fn executableExists(path: []const u8) bool {
@@ -137,15 +158,30 @@ pub fn collectGpu(alloc: std.mem.Allocator) GpuInfo {
 }
 
 fn collectNvidia(alloc: std.mem.Allocator) GpuInfo {
-    const data = runCapture(alloc, &.{ "/usr/bin/nvidia-smi", "-q", "-x" }) orelse return .{};
+    const bin = findExecutable("nvidia-smi", "/usr/bin/nvidia-smi") orelse return .{};
+    const argv = [_][]const u8{ bin, "-q", "-x" };
+    const data = runCapture(alloc, &argv, 10_000) orelse return .{};
     defer alloc.free(data);
+    return parseNvidiaXml(alloc, data);
+}
+
+/// 解析 `nvidia-smi -q -x` 输出（抽成纯函数便于单测）。
+fn parseNvidiaXml(alloc: std.mem.Allocator, data: []const u8) GpuInfo {
     var info = GpuInfo{};
 
-    // 解析 <gpu>…</gpu> 块：product_name / gpu_util / fb_memory_usage total,used
+    // 解析 <gpu ...>…</gpu> 块：product_name / gpu_util / fb_memory_usage total,used。
+    // 真实 nvidia-smi 输出带属性（<gpu id="0000:01:00.0">），不能只匹配字面 "<gpu>"。
     var pos: usize = 0;
     var stats: std.ArrayList(GpuStat) = .empty;
     var models: std.ArrayList([]u8) = .empty;
-    while (std.mem.indexOfPos(u8, data, pos, "<gpu>")) |start| {
+    while (std.mem.indexOfPos(u8, data, pos, "<gpu")) |tag_start| {
+        const tag_end = std.mem.indexOfPos(u8, data, tag_start, ">") orelse break;
+        // 排除 <gpus> 之类
+        if (tag_end == tag_start + 4) {} else if (data[tag_start + 4] != ' ' and data[tag_start + 4] != '\t' and data[tag_start + 4] != '\n' and data[tag_start + 4] != '\r') {
+            pos = tag_start + 4;
+            continue;
+        }
+        const start = tag_end + 1;
         const end = std.mem.indexOfPos(u8, data, start, "</gpu>") orelse break;
         const block = data[start..end];
         pos = end + 6;
@@ -160,7 +196,7 @@ fn collectNvidia(alloc: std.mem.Allocator) GpuInfo {
         // fb_memory_usage 块内含 total/used
         if (std.mem.indexOf(u8, block, "<fb_memory_usage>")) |fb_start| {
             const fb_end = std.mem.indexOf(u8, block[fb_start..], "</fb_memory_usage>") orelse block.len;
-            const fb = block[fb_start..fb_start + fb_end];
+            const fb = block[fb_start .. fb_start + fb_end];
             if (tagValue(alloc, fb, "used")) |u| {
                 stat.memory_used = parseMiB(u);
                 alloc.free(u);
@@ -207,8 +243,9 @@ fn parseMiB(s: []const u8) u64 {
 }
 
 fn collectAmd(alloc: std.mem.Allocator) GpuInfo {
-    const argv = [_][]const u8{ "/usr/bin/rocm-smi", "-u", "--showproductname", "--json" };
-    const data = runCapture(alloc, &argv) orelse return .{};
+    const bin = findExecutable("rocm-smi", "/usr/bin/rocm-smi") orelse return .{};
+    const argv = [_][]const u8{ bin, "-u", "--showproductname", "--json" };
+    const data = runCapture(alloc, &argv, 10_000) orelse return .{};
     defer alloc.free(data);
     var info = GpuInfo{};
 
@@ -244,12 +281,14 @@ fn collectAmd(alloc: std.mem.Allocator) GpuInfo {
     return info;
 }
 
-/// 运行子进程并捕获 stdout（失败返回 null）
-fn runCapture(alloc: std.mem.Allocator, argv: []const []const u8) ?[]u8 {
+/// 运行子进程并捕获 stdout（失败返回 null）。带超时：工具卡死时杀进程组并返回 null，
+/// 不让 GPU 采集拖死状态上报（对齐 Go gpuToolTimeout = 10s）。
+fn runCapture(alloc: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32) ?[]u8 {
     const io = compat.io();
+    const linux = std.os.linux;
     var fds: [2]std.posix.fd_t = undefined;
     {
-        const rc = std.os.linux.pipe2(&fds, .{});
+        const rc = linux.pipe2(&fds, .{ .CLOEXEC = true });
         switch (std.posix.errno(rc)) {
             .SUCCESS => {},
             else => return null,
@@ -260,24 +299,57 @@ fn runCapture(alloc: std.mem.Allocator, argv: []const []const u8) ?[]u8 {
         .stdin = .ignore,
         .stdout = .{ .file = .{ .handle = fds[1], .flags = .{ .nonblocking = false } } },
         .stderr = .ignore,
+        .pgid = 0,
     }) catch {
         compat.close(fds[0]);
         compat.close(fds[1]);
         return null;
     };
     compat.close(fds[1]);
+    const pid: std.posix.pid_t = child.id orelse 0;
 
     var out: std.ArrayList(u8) = .empty;
     var buf: [16384]u8 = undefined;
-    while (true) {
+    var timed_out = false;
+    var pipe_open = true;
+    const deadline = compat.milliTimestamp() + @as(i64, timeout_ms);
+    while (pipe_open) {
+        const now = compat.milliTimestamp();
+        if (now >= deadline) {
+            timed_out = true;
+            _ = linux.kill(-pid, .KILL);
+            _ = linux.kill(pid, .KILL);
+            break;
+        }
+        var pfd = [_]linux.pollfd{.{ .fd = @intCast(fds[0]), .events = linux.POLL.IN, .revents = 0 }};
+        const pn = linux.poll(&pfd, 1, @intCast(@min(deadline - now, 200)));
+        switch (std.posix.errno(pn)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => break,
+        }
+        if (pn == 0) continue;
         const n = compat.read(fds[0], &buf) catch break;
-        if (n == 0) break;
+        if (n == 0) {
+            pipe_open = false;
+            break;
+        }
         if (out.items.len < 4 * 1024 * 1024) {
             out.appendSlice(alloc, buf[0..n]) catch break;
         }
     }
     compat.close(fds[0]);
-    const term = child.wait(io) catch return null;
+    if (timed_out) {
+        var status: u32 = 0;
+        _ = linux.wait4(pid, &status, 0, null);
+        child.id = null;
+        out.deinit(alloc);
+        return null;
+    }
+    const term = child.wait(io) catch {
+        out.deinit(alloc);
+        return null;
+    };
     switch (term) {
         .exited => |code| if (code != 0) {
             out.deinit(alloc);
@@ -306,4 +378,24 @@ fn parseMiBTest(s: []const u8) u64 {
     const no_suffix = std.mem.trimEnd(u8, s, "MiB");
     const f = std.fmt.parseFloat(f64, std.mem.trim(u8, no_suffix, " \n\t")) catch return 0;
     return @intFromFloat(f);
+}
+
+test "nvidia gpu block parser accepts attributes and memory" {
+    const alloc = std.testing.allocator;
+    const data =
+        \\<nvidia_smi_log><gpu id="0000:01:00.0"><product_name>NVIDIA GeForce RTX 4090</product_name>
+        \\<utilization><gpu_util>15 %</gpu_util></utilization>
+        \\<fb_memory_usage><total>24564 MiB</total><used>1024 MiB</used></fb_memory_usage></gpu></nvidia_smi_log>
+    ;
+    const info = parseNvidiaXml(alloc, data);
+    defer {
+        for (info.models) |m| alloc.free(m);
+        alloc.free(info.models);
+        alloc.free(info.stats);
+    }
+    try std.testing.expectEqual(@as(usize, 1), info.stats.len);
+    try std.testing.expectEqual(@as(f64, 15), info.stats[0].utilization);
+    try std.testing.expectEqual(@as(u64, 1024), info.stats[0].memory_used);
+    try std.testing.expectEqual(@as(u64, 24564), info.stats[0].memory_total);
+    try std.testing.expectEqualStrings("NVIDIA GeForce RTX 4090", info.models[0]);
 }

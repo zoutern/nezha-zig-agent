@@ -701,10 +701,15 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                 peer_cert_not_after = subject.validity.not_after;
                                 peer_issuer_cn_len = dnCommonName(subject.issuer(), &peer_issuer_cn_buf);
 
-                                // Verify the host on the first certificate.
+                                // Verify the host on the first certificate. 跳过 CA 校验时
+                                // 不做主机名校验（对齐 Go InsecureSkipVerify）；正常校验时
+                                // 支持 IP SAN（std 的 verifyHostName 只匹配 dNSName）。
                                 switch (options.host) {
                                     .no_verification => {},
-                                    .explicit => try subject.verifyHostName(host),
+                                    .explicit => switch (options.ca) {
+                                        .no_verification => {},
+                                        else => try verifyHostOrIp(subject, host),
+                                    },
                                 }
 
                                 // Keep track of the public key for the
@@ -1409,6 +1414,35 @@ fn big(x: anytype) @TypeOf(x) {
         .big => x,
         .little => @byteSwap(x),
     };
+}
+
+// ---------------------------------------------------------------------------
+// 主机名校验：std 的 verifyHostName 只匹配 dNSName SAN，证书里用 IP SAN
+// 按 IP 直连 dashboard 时会误判；这里补充 iPAddress SAN 的匹配。
+
+fn verifyHostOrIp(subject: Certificate.Parsed, host: []const u8) !void {
+    if (std.Io.net.IpAddress.parse(host, 0)) |ip| {
+        const want: []const u8 = switch (ip) {
+            .ip4 => |v4| &v4.bytes,
+            .ip6 => |v6| &v6.bytes,
+        };
+        const san_bytes = subject.subjectAltName();
+        if (san_bytes.len == 0) {
+            // 无 SAN：只能按 CN 比对（CN 为 IP 字面量）。
+            if (std.mem.eql(u8, subject.commonName(), host)) return;
+            return error.CertificateHostMismatch;
+        }
+        const seq = derParse(san_bytes) orelse return error.CertificateHostMismatch;
+        var body = seq.content;
+        while (body.len > 0) {
+            const el = derParse(body) orelse break;
+            // context-specific primitive tag 7 = iPAddress
+            if (body[0] == 0x87 and std.mem.eql(u8, el.content, want)) return;
+            body = body[el.header_len + el.content.len ..];
+        }
+        return error.CertificateHostMismatch;
+    } else |_| {}
+    return subject.verifyHostName(host);
 }
 
 // ---------------------------------------------------------------------------

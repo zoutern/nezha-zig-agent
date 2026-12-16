@@ -51,10 +51,16 @@ pub const Call = struct {
     stream: *h2.Stream,
     /// grpc-status 非零时的错误信息
     status_message: []u8 = &.{},
+    released: bool = false,
 
+    /// 释放流槽位与连接/流引用。可重复调用。
     pub fn deinit(self: *Call) void {
         if (self.status_message.len > 0) self.conn.alloc.free(self.status_message);
-        // 流槽位由连接生命周期统一回收
+        self.status_message = &.{};
+        if (!self.released) {
+            self.released = true;
+            self.conn.releaseStream(self.stream);
+        }
     }
 
     /// 发送一条消息（自动 5 字节封装）。
@@ -66,7 +72,7 @@ pub const Call = struct {
     }
 
     pub fn closeSend(self: *Call) !void {
-        try self.conn.sendData(self.stream, &.{}, true);
+        try self.conn.sendEndStream(self.stream);
     }
 
     /// 接收一条消息（阻塞，带截止时间）。返回拷贝，调用者释放。
@@ -75,7 +81,7 @@ pub const Call = struct {
         while (true) {
             var message: ?[]u8 = null;
             var status_snapshot: ?i64 = null;
-            var should_wait = false;
+            var consumed: usize = 0;
             {
                 stream.mutex.lock();
                 defer stream.mutex.unlock();
@@ -87,7 +93,7 @@ pub const Call = struct {
                     if (stream.buf.items.len >= 5 + body_len) {
                         const body = try alloc.dupe(u8, stream.buf.items[5 .. 5 + body_len]);
                         // 从缓冲头部移除已消费字节
-                        const consumed = 5 + @as(usize, body_len);
+                        consumed = 5 + @as(usize, body_len);
                         std.mem.copyForwards(u8, stream.buf.items[0 .. stream.buf.items.len - consumed], stream.buf.items[consumed..]);
                         stream.buf.shrinkRetainingCapacity(stream.buf.items.len - consumed);
                         message = body;
@@ -106,9 +112,11 @@ pub const Call = struct {
                     if (stream.reset_code != null) return Error.StreamReset;
                     if (stream.remote_closed) return Error.UnexpectedEof;
                     if (self.conn.isDead()) return Error.ConnectionDead;
-                    should_wait = true;
                 }
             }
+
+            // 消费后补偿接收窗口
+            if (consumed > 0) self.conn.onStreamConsumed(stream, consumed);
 
             if (message) |m| {
                 if (status_snapshot) |status| {
@@ -123,13 +131,10 @@ pub const Call = struct {
 
             const now = compat.nanoTimestamp();
             if (now >= deadline_ns) return Error.Timeout;
-            if (should_wait) {
-                // timedWait 契约：调用时持锁，内部解锁等待、返回时重新加锁
-                stream.mutex.lock();
-                _ = stream.cond.timedWait(&stream.mutex, @intCast(@min(deadline_ns - now, std.time.ns_per_s)));
-                stream.mutex.unlock();
-            }
-
+            // timedWait 契约：调用时持锁，内部解锁等待、返回时重新加锁
+            stream.mutex.lock();
+            _ = stream.cond.timedWait(&stream.mutex, @intCast(@min(deadline_ns - now, 100 * std.time.ns_per_ms)));
+            stream.mutex.unlock();
         }
     }
 
@@ -166,7 +171,7 @@ pub const Call = struct {
             const now = compat.nanoTimestamp();
             if (now >= deadline_ns) return Error.Timeout;
             stream.mutex.lock();
-            _ = stream.cond.timedWait(&stream.mutex, @intCast(@min(deadline_ns - now, std.time.ns_per_s)));
+            _ = stream.cond.timedWait(&stream.mutex, @intCast(@min(deadline_ns - now, 100 * std.time.ns_per_ms)));
             stream.mutex.unlock();
         }
     }
@@ -182,7 +187,20 @@ pub fn unaryCall(
     request_msg: []const u8,
     timeout_ns: u64,
 ) ![]u8 {
-    var headers = try requestHeaders(alloc, path, authority, "http", metadata);
+    return unaryCallScheme(conn, alloc, path, authority, "http", metadata, request_msg, timeout_ns);
+}
+
+pub fn unaryCallScheme(
+    conn: *h2.Conn,
+    alloc: std.mem.Allocator,
+    path: []const u8,
+    authority: []const u8,
+    scheme: []const u8,
+    metadata: []const h2.HeaderPair,
+    request_msg: []const u8,
+    timeout_ns: u64,
+) ![]u8 {
+    var headers = try requestHeaders(alloc, path, authority, scheme, metadata);
     defer headers.deinit(alloc);
     const stream = try conn.startRequest(headers.items);
 

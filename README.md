@@ -9,9 +9,10 @@
 ### 协议与连接
 
 - **gRPC over HTTP/2**：手写 HTTP/2 帧层（流多路复用、流控、PING/GOAWAY/CONTINUATION）、
-  HPACK 编解码（静态/动态表 + 霍夫曼）、protobuf wire format 编解码。
-- **TLS**：`--tls` 校验证书（加载系统 CA），`--insecure-tls` 跳过校验；内置 vendored
-  std TLS 客户端并补充 ALPN `h2`（gRPC over TLS 必需）。
+  HPACK 编解码（静态/动态表 + 霍夫曼）、protobuf wire format 编解码；连接与流带引用计数，
+  单流发送串行化，接收窗口按消费补偿，流槽位随 `Call` 释放复用。
+- **TLS**：`--tls` 校验证书（加载系统 CA，支持 DNS 名与 IP SAN），`--insecure-tls` 跳过
+  证书与主机名校验；内置 vendored std TLS 客户端并补充 ALPN `h2`（gRPC over TLS 必需）。
 - **核心 RPC**：`ReportSystemInfo2`（一元）、`RequestTask`（常驻任务流）、
   `ReportSystemState`（双向状态流）、`ReportGeoIP`、`IOStream`（终端/NAT/FM 数据桥接）。
   认证元数据：`client-uuid` / `client-secret`。
@@ -44,14 +45,17 @@
   TIOCSWINSZ resize），30s keepalive，attach/输入/resize 帧对齐 Go agent。
 - **NAT 穿透**（type=9）：`TaskNAT{StreamID, Host}` → IOStream → 桥接本地 TCP，
   半关闭排空（30s）与 30s keepalive。
-- **FM 文件管理器**（type=11）：NZFN/NZTD/NERR/NZUP 帧协议，列目录/下载/上传。
+- **FM 文件管理器**（type=11）：v2 带帧协议（NZHI 协商、NZL2 分页列表、NZDC/NZDE 下载）
+  并兼容旧协议（NZFN/NZTD/NERR/NZUP），1MiB 整片下载、上传失败先排空剩余 body。
 - **FsTransfer**（type=20）：NZTD/NZTU/NZTC/NZTO/NZTE 分块传输，1MiB 分块、100MiB 上限、
   sha256 校验、if_match 前置、临时文件原子落盘。
-- **MCP 文件/执行**（type=15–19）：exec、fs.list/read/write/delete，路径校验、
-  输出截断、if_match_sha256 前置校验等。
+- **MCP 文件/执行**（type=15–19）：exec（独立进程组、环境变量白名单、300s/1MiB 上限）、
+  fs.list/read/write/delete（绝对路径与根目录校验、FIFO/符号链接拒绝、原子写入并保留原权限、
+  if_match_sha256 前置校验、Lstat 语义与 link_target）。
 - **任务门禁**：`disable_command_execute` 拒绝终端/exec/fs/FM/FsTransfer；
   `disable_send_query` 拒绝 HTTP/ICMP/TCP 监控；`disable_nat` 拒绝 NAT 任务。
-- **重连**：连接断开/面板重启后 10s 自动重连并重新注册。
+- **重连**：连接断开/面板重启后 10s 自动重连并重新注册；任务流空闲不再超时断开，
+  任务在独立线程执行不阻塞收流，连接关闭前统一取消并等待所有长会话线程。
 
 ### 配置与更新
 
@@ -76,9 +80,9 @@
 
 | 指标 | Go agent 2.3.5 | nezha-agent-zig |
 | --- | ---: | ---: |
-| linux-amd64 二进制（ReleaseSmall） | ~8.5 MB | **~845 KB** |
+| linux-amd64 二进制（ReleaseSmall） | ~8.5 MB | **~857 KB** |
 | 常驻 RSS | ~17 MB | **~1–3 MB** |
-| 线程数 | 9 | 3–5 |
+| 线程数 | 9 | 3–6 |
 
 ## 构建与运行
 
@@ -211,4 +215,8 @@ git push origin v0.2.1
 - 配置解析（列表/map/引号/注释/环境变量覆盖）与热重载。
 - 自更新端到端：v0.1.0 二进制从 GitHub Release v0.2.0 下载、SHA256SUMS 校验并
   成功替换自身，替换后 sha256 与 Release 资产一致。
-- `zig build test`：60 项通过、1 项按环境跳过（本地无 dashboard 时 HTTP 测试跳过）。
+- 2026-12 修复批次后回归：本地 dashboard v2.12.1 上验证注册/状态/GeoIP/Web 终端/FM v2+旧协议/
+  ReportConfig/ApplyConfig 热重载；生产面板 `nezha.wir.kdns.fr:443` 上两台容器测试机
+  （Debian 13 / Alpine）TLS 校验连接、在线会话与状态上报持续正常。
+- `zig build test`：78 项通过、1 项按环境跳过（本地无 dashboard 或未设置
+  `NZ_TEST_SECRET`/`NZ_TEST_UUID` 时集成测试跳过）。

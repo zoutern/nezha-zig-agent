@@ -1,6 +1,10 @@
 //! 面向 gRPC 客户端场景的最小 HTTP/2 实现：
 //! 连接前奏、SETTINGS/PING/WINDOW_UPDATE/GOAWAY、DATA/HEADERS/CONTINUATION、
 //! 发送流控与接收侧 WINDOW_UPDATE 补偿。TLS 与 h2c 均通过外部传入的 fd 使用。
+//!
+//! 生命周期：Conn 使用引用计数。`connect` 返回的实例带 1 个 owner 引用，每个
+//! 活跃流（Call）额外持有 1 个引用；`close()` 只标记死亡、唤醒读者并释放 owner
+//! 引用，真正的内存释放在最后一个流释放后发生，避免会话线程在连接关闭后 UAF。
 
 const std = @import("std");
 const posix = std.posix;
@@ -14,31 +18,13 @@ pub const Error = error{
     StreamReset,
     NoFreeStream,
     OutOfMemory,
+    Canceled,
 };
 
-pub const max_streams = 32;
-/// 单流接收缓冲上限（dashboard 下发的消息都很小，4MB 足够宽裕）
+pub const max_streams = 128;
+/// 单流接收缓冲上限（超过即重置该流，不影响其他流）
 const max_stream_buf = 4 * 1024 * 1024;
 const window_top_up_threshold = 16 * 1024;
-
-pub const Stream = struct {
-    id: u32 = 0,
-    in_use: bool = false,
-    /// 服务端响应头已到
-    response_headers_done: bool = false,
-    /// 已收到 END_STREAM（HEADERS 带 END_STREAM 即 trailers）
-    remote_closed: bool = false,
-    /// 我们已发送 END_STREAM
-    local_closed: bool = false,
-    reset_code: ?u32 = null,
-    grpc_status: ?i64 = null,
-    grpc_message: []u8 = &.{},
-    send_window: i64 = 65535,
-    recv_unacked: usize = 0,
-    buf: std.ArrayList(u8) = .empty,
-    mutex: compat.Mutex = .{},
-    cond: compat.Cond = .{},
-};
 
 pub const HeaderPair = [2][]const u8;
 
@@ -67,19 +53,18 @@ pub const TlsWrap = struct {
         wrap.file_writer.interface.flush() catch return Error.ConnectionDead;
     }
 
-    /// 读到 EOF 或填满 buf；TLS 层对端正常关闭返回已读数据
+    /// 读到 EOF 或填满 buf；TLS 层对端正常关闭返回已读数据。
+    /// 返回 null 表示底层读失败（非正常 EOF）。
     pub fn readSome(wrap: *TlsWrap, buf: []u8) Error!usize {
-        // Reader 接口将 TLS 层错误折叠为 ReadFailed/EndOfStream；
-        // 读到对端关闭（含 close_notify）时返回 0
-        return wrap.client.reader.readSliceShort(buf) catch 0;
+        return wrap.client.reader.readSliceShort(buf) catch return Error.ConnectionDead;
     }
 
-    /// 读取到对端关闭，追加到 out；返回总字节数
+    /// 读取到对端关闭，追加到 out；返回总字节数。读错误向上抛出。
     pub fn readAllTo(wrap: *TlsWrap, alloc: std.mem.Allocator, out: *std.ArrayList(u8), max: usize) !usize {
         var total: usize = 0;
         var buf: [16384]u8 = undefined;
         while (total < max) {
-            const chunk = wrap.readSome(&buf) catch break;
+            const chunk = try wrap.readSome(&buf);
             if (chunk == 0) break;
             const space = max -| total;
             out.appendSlice(alloc, buf[0..@min(chunk, space)]) catch return Error.OutOfMemory;
@@ -125,7 +110,7 @@ pub fn createTlsWrap(alloc: std.mem.Allocator, fd: posix.fd_t, host: []const u8,
 
     const opts: TlsClient.Options = switch (mode) {
         .insecure => .{
-            // 始终发送 SNI（服务器路由需要），仅跳过 CA 校验（与 Go agent InsecureSkipVerify 的差异：主机名仍校验）
+            // 跳过 CA 与主机名校验（对齐 Go InsecureSkipVerify），仍发送 SNI。
             .host = .{ .explicit = host },
             .ca = .{ .no_verification = {} },
             .read_buffer = wrap.tls_read_buf,
@@ -168,12 +153,69 @@ pub fn createTlsWrap(alloc: std.mem.Allocator, fd: posix.fd_t, host: []const u8,
     return wrap;
 }
 
+pub fn destroyTlsWrap(alloc: std.mem.Allocator, wrap: *TlsWrap) void {
+    wrap.client = undefined;
+    alloc.free(wrap.raw_read_buf);
+    alloc.free(wrap.raw_write_buf);
+    alloc.free(wrap.tls_read_buf);
+    alloc.free(wrap.tls_write_buf);
+    if (wrap.ca_lock) |l| alloc.destroy(l);
+    wrap.ca_bundle.deinit(std.heap.page_allocator);
+    alloc.destroy(wrap);
+}
+
+pub const Stream = struct {
+    alloc: std.mem.Allocator,
+    id: u32 = 0,
+    /// 服务端响应头已到
+    response_headers_done: bool = false,
+    /// 已收到 END_STREAM（HEADERS 带 END_STREAM 即 trailers）
+    remote_closed: bool = false,
+    /// 我们已发送 END_STREAM
+    local_closed: bool = false,
+    reset_code: ?u32 = null,
+    grpc_status: ?i64 = null,
+    grpc_message: []u8 = &.{},
+    send_window: i64 = 65535,
+    recv_unacked: usize = 0,
+    buf: std.ArrayList(u8) = .empty,
+    /// 串行化同一流上的 DATA 帧，避免并发发送把 gRPC 消息帧交错
+    send_mutex: compat.Mutex = .{},
+    /// 可选取消标志：置位后阻塞中的 sendData 立即返回 error.Canceled
+    cancel_flag: ?*std.atomic.Value(bool) = null,
+    mutex: compat.Mutex = .{},
+    cond: compat.Cond = .{},
+    refs: std.atomic.Value(u32) = .init(1),
+
+    fn retain(self: *Stream) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *Stream) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            self.buf.deinit(self.alloc);
+            if (self.grpc_message.len > 0) self.alloc.free(self.grpc_message);
+            self.alloc.destroy(self);
+        }
+    }
+};
+
+pub fn streamRetain(s: *Stream) void {
+    s.retain();
+}
+
+pub fn streamRelease(s: *Stream) void {
+    s.release();
+}
+
 pub const Conn = struct {
     alloc: std.mem.Allocator,
     fd: posix.fd_t,
-    streams: [max_streams]Stream = @splat(.{}),
+    streams: [max_streams]?*Stream = @splat(null),
+    streams_mutex: compat.Mutex = .{},
     next_stream_id: u32 = 1,
     dead: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    refs: std.atomic.Value(u32) = .init(1),
 
     writer_mutex: compat.Mutex = .{},
     windows_mutex: compat.Mutex = .{},
@@ -211,7 +253,7 @@ pub const Conn = struct {
         // 连接前奏 + 我方 SETTINGS（默认值）
         try self.writeAll("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
         try self.writeFrame(0x4, 0, 0, &.{});
-    
+
         self.reader_thread = std.Thread.spawn(.{}, readerLoop, .{self}) catch |err| {
             self.markDead();
             return err;
@@ -219,6 +261,32 @@ pub const Conn = struct {
         return self;
     }
 
+    pub fn retain(self: *Conn) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *Conn) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) self.destroy();
+    }
+
+    pub fn retainRef(self: *Conn) void {
+        self.retain();
+    }
+
+    pub fn releaseRef(self: *Conn) void {
+        self.release();
+    }
+
+    fn destroy(self: *Conn) void {
+        compat.close(self.fd);
+        if (self.tls) |wrap| destroyTlsWrap(self.alloc, wrap);
+        self.hpack_dyn.deinit();
+        self.continuation_buf.deinit(self.alloc);
+        self.alloc.destroy(self);
+    }
+
+    /// 关闭连接：标记死亡、唤醒读者并释放 owner 引用。
+    /// 内存释放延迟到所有活跃流释放之后。
     pub fn close(self: *Conn) void {
         self.markDead();
         compat.shutdownWrite(self.fd);
@@ -226,24 +294,7 @@ pub const Conn = struct {
             t.join();
             self.reader_thread = null;
         }
-        compat.close(self.fd);
-        if (self.tls) |wrap| {
-            wrap.client = undefined;
-            self.alloc.free(wrap.raw_read_buf);
-            self.alloc.free(wrap.raw_write_buf);
-            self.alloc.free(wrap.tls_read_buf);
-            self.alloc.free(wrap.tls_write_buf);
-            if (wrap.ca_lock) |l| self.alloc.destroy(l);
-            wrap.ca_bundle.deinit(std.heap.page_allocator);
-            self.alloc.destroy(wrap);
-        }
-        self.hpack_dyn.deinit();
-        self.continuation_buf.deinit(self.alloc);
-        for (&self.streams) |*s| {
-            s.buf.deinit(self.alloc);
-            if (s.grpc_message.len > 0) self.alloc.free(s.grpc_message);
-        }
-        self.alloc.destroy(self);
+        self.release();
     }
 
     fn startTls(self: *Conn, host: []const u8, mode: TlsMode) !void {
@@ -252,14 +303,27 @@ pub const Conn = struct {
 
     pub fn markDead(self: *Conn) void {
         if (self.dead.swap(true, .acq_rel)) return;
+        // 先取 streams 快照并 retain，再逐个唤醒，避免持锁调用回调
+        var snap: [max_streams]?*Stream = @splat(null);
+        self.streams_mutex.lock();
+        for (self.streams, 0..) |slot, i| {
+            if (slot) |s| {
+                s.retain();
+                snap[i] = s;
+            }
+        }
+        self.streams_mutex.unlock();
+        for (snap) |maybe| {
+            if (maybe) |s| {
+                s.mutex.lock();
+                s.cond.broadcast();
+                s.mutex.unlock();
+                s.release();
+            }
+        }
         self.windows_mutex.lock();
         self.windows_cond.broadcast();
         self.windows_mutex.unlock();
-        for (&self.streams) |*s| {
-            s.mutex.lock();
-            s.cond.broadcast();
-            s.mutex.unlock();
-        }
     }
 
     pub fn isDead(self: *Conn) bool {
@@ -268,9 +332,7 @@ pub const Conn = struct {
 
     fn writeAll(self: *Conn, bytes: []const u8) !void {
         if (self.tls) |wrap| {
-            wrap.client.writer.writeAll(bytes) catch return Error.ConnectionDead;
-            wrap.client.writer.flush() catch return Error.ConnectionDead;
-            wrap.file_writer.interface.flush() catch return Error.ConnectionDead;
+            wrap.writeAll(bytes) catch return Error.ConnectionDead;
             return;
         }
         var off: usize = 0;
@@ -300,37 +362,118 @@ pub const Conn = struct {
     }
 
     /// 分配流并作为客户端发送请求头（END_HEADERS，流保持打开）。
+    /// 新流持有一个 Conn 引用，由 releaseStream 释放。
     pub fn startRequest(self: *Conn, headers: []const HeaderPair) !*Stream {
         var block: std.ArrayList(u8) = .empty;
         defer block.deinit(self.alloc);
         try hpack.encodeBlock(self.alloc, headers, &block);
 
+        const stream = try self.alloc.create(Stream);
+        errdefer self.alloc.destroy(stream);
+        stream.* = .{ .alloc = self.alloc };
+
         self.writer_mutex.lock();
         defer self.writer_mutex.unlock();
-        const stream = self.allocStreamLocked() catch return Error.NoFreeStream;
-        errdefer stream.in_use = false;
+
+        self.streams_mutex.lock();
+        var slot_idx: ?usize = null;
+        for (self.streams, 0..) |s, i| {
+            if (s == null) {
+                slot_idx = i;
+                break;
+            }
+        }
+        const idx = slot_idx orelse {
+            self.streams_mutex.unlock();
+            return Error.NoFreeStream;
+        };
         stream.id = self.next_stream_id;
         self.next_stream_id += 2;
-        // 单帧足够（请求头约 200B）
-        try self.writeFrameLocked(0x1, 0x4, stream.id, block.items);
+        self.windows_mutex.lock();
+        stream.send_window = self.peer_initial_window;
+        self.windows_mutex.unlock();
+        self.streams[idx] = stream;
+        self.streams_mutex.unlock();
+        self.retain();
+
+        self.writeFrameLocked(0x1, 0x4, stream.id, block.items) catch |err| {
+            self.streams_mutex.lock();
+            if (self.streams[idx] == stream) self.streams[idx] = null;
+            self.streams_mutex.unlock();
+            stream.release();
+            self.release();
+            return err;
+        };
         return stream;
     }
 
-    fn allocStreamLocked(self: *Conn) !*Stream {
-        for (&self.streams) |*s| {
-            if (!s.in_use) {
-                if (s.grpc_message.len > 0) self.alloc.free(s.grpc_message);
-                s.* = .{};
-                s.in_use = true;
-                return s;
+    /// 释放流：从连接槽位移除并释放流与连接引用。由 Call.deinit 调用一次。
+    pub fn releaseStream(self: *Conn, stream: *Stream) void {
+        self.streams_mutex.lock();
+        for (&self.streams) |*slot| {
+            if (slot.* == stream) {
+                slot.* = null;
+                break;
             }
         }
-        return Error.NoFreeStream;
+        self.streams_mutex.unlock();
+        stream.release();
+        self.release();
     }
 
+    /// 消费了流上的 n 字节后发送 WINDOW_UPDATE（消费驱动，避免缓冲无限增长）。
+    pub fn onStreamConsumed(self: *Conn, stream: *Stream, n: usize) void {
+        if (n == 0 or self.isDead()) return;
+        var stream_inc: usize = 0;
+        var conn_inc: usize = 0;
+        self.windows_mutex.lock();
+        stream.recv_unacked += n;
+        self.conn_recv_unacked += n;
+        if (stream.recv_unacked >= window_top_up_threshold) {
+            stream_inc = stream.recv_unacked;
+            stream.recv_unacked = 0;
+        }
+        if (self.conn_recv_unacked >= window_top_up_threshold) {
+            conn_inc = self.conn_recv_unacked;
+            self.conn_recv_unacked = 0;
+        }
+        self.windows_mutex.unlock();
+        if (stream_inc > 0) {
+            var buf: [4]u8 = undefined;
+            std.mem.writeInt(u32, &buf, @intCast(stream_inc), .big);
+            self.writeFrame(0x8, 0, stream.id, &buf) catch {};
+        }
+        if (conn_inc > 0) {
+            var buf: [4]u8 = undefined;
+            std.mem.writeInt(u32, &buf, @intCast(conn_inc), .big);
+            self.writeFrame(0x8, 0, 0, &buf) catch {};
+        }
+    }
+
+    fn sendConnWindowUpdate(self: *Conn, n: usize) void {
+        if (n == 0 or self.isDead()) return;
+        var buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &buf, @intCast(n), .big);
+        self.writeFrame(0x8, 0, 0, &buf) catch {};
+    }
+
+    /// 发送 DATA（自动分帧、等待流控窗口）。同一流上的多次调用被 send_mutex 串行化。
     pub fn sendData(self: *Conn, stream: *Stream, bytes: []const u8, end_stream: bool) !void {
+        stream.send_mutex.lock();
+        defer stream.send_mutex.unlock();
+
         var off: usize = 0;
         while (true) {
+            if (self.dead.load(.acquire)) return Error.ConnectionDead;
+            if (stream.cancel_flag) |f| {
+                if (f.load(.acquire)) return Error.Canceled;
+            }
+            {
+                stream.mutex.lock();
+                defer stream.mutex.unlock();
+                if (stream.reset_code != null) return Error.StreamReset;
+                if (stream.local_closed) return Error.StreamReset;
+            }
             const remaining = bytes.len - off;
             const chunk_max = @min(remaining, self.peer_max_frame);
             // 等待流级 + 连接级发送窗口（不持写锁等待，避免阻塞 reader 的 ACK 帧）
@@ -341,12 +484,27 @@ pub const Conn = struct {
                     self.windows_mutex.unlock();
                     return Error.ConnectionDead;
                 }
+                if (stream.cancel_flag) |f| {
+                    if (f.load(.acquire)) {
+                        self.windows_mutex.unlock();
+                        return Error.Canceled;
+                    }
+                }
+                {
+                    stream.mutex.lock();
+                    const reset = stream.reset_code != null or stream.local_closed;
+                    stream.mutex.unlock();
+                    if (reset) {
+                        self.windows_mutex.unlock();
+                        return Error.StreamReset;
+                    }
+                }
                 const avail = @min(self.conn_send_window, stream.send_window);
                 if (avail > 0) {
                     take = @intCast(@min(avail, @as(i64, @intCast(chunk_max))));
                     break;
                 }
-                _ = self.windows_cond.timedWait(&self.windows_mutex, std.time.ns_per_s);
+                _ = self.windows_cond.timedWait(&self.windows_mutex, 100 * std.time.ns_per_ms);
             }
             self.conn_send_window -= @intCast(take);
             stream.send_window -= @intCast(take);
@@ -357,16 +515,39 @@ pub const Conn = struct {
             off += take;
             if (off >= bytes.len) break;
         }
-        if (end_stream) stream.local_closed = true;
+        if (end_stream) {
+            stream.mutex.lock();
+            stream.local_closed = true;
+            stream.mutex.unlock();
+        }
+    }
+
+    /// 发送空 END_STREAM（不消耗窗口，不等待流控）。
+    pub fn sendEndStream(self: *Conn, stream: *Stream) !void {
+        stream.send_mutex.lock();
+        defer stream.send_mutex.unlock();
+        if (self.dead.load(.acquire)) return Error.ConnectionDead;
+        {
+            stream.mutex.lock();
+            defer stream.mutex.unlock();
+            if (stream.local_closed) return;
+            stream.local_closed = true;
+        }
+        try self.writeFrame(0x0, 0x1, stream.id, &.{});
     }
 
     pub fn rstStream(self: *Conn, stream: *Stream, code: u32) void {
         var payload: [4]u8 = undefined;
         std.mem.writeInt(u32, &payload, code, .big);
         self.writeFrame(0x3, 0, stream.id, &payload) catch {};
+        stream.mutex.lock();
         stream.remote_closed = true;
-        stream.reset_code = code;
+        if (stream.reset_code == null) stream.reset_code = code;
         stream.cond.broadcast();
+        stream.mutex.unlock();
+        self.windows_mutex.lock();
+        self.windows_cond.broadcast();
+        self.windows_mutex.unlock();
     }
 
     fn readFull(self: *Conn, buf: []u8) !void {
@@ -418,30 +599,49 @@ pub const Conn = struct {
         self.markDead();
     }
 
-    fn handleData(self: *Conn, stream_id: u32, payload: []const u8) !void {
-        const stream = self.findStream(stream_id) orelse return;
-        stream.mutex.lock();
-        defer stream.mutex.unlock();
-        if (stream.remote_closed) return Error.ProtocolError;
-        if (stream.buf.items.len + payload.len > max_stream_buf) return Error.ProtocolError;
-        stream.buf.appendSlice(self.alloc, payload) catch return Error.OutOfMemory;
-        stream.cond.broadcast();
+    fn findStreamRetained(self: *Conn, stream_id: u32) ?*Stream {
+        self.streams_mutex.lock();
+        defer self.streams_mutex.unlock();
+        for (self.streams) |slot| {
+            if (slot) |s| {
+                if (s.id == stream_id) {
+                    s.retain();
+                    return s;
+                }
+            }
+        }
+        return null;
+    }
 
-        // 接收侧流控补偿
-        stream.recv_unacked += payload.len;
-        self.conn_recv_unacked += payload.len;
-        if (stream.recv_unacked >= window_top_up_threshold) {
-            var buf: [4]u8 = undefined;
-            std.mem.writeInt(u32, &buf, @intCast(stream.recv_unacked), .big);
-            self.writeFrame(0x8, 0, stream.id, &buf) catch {};
-            stream.recv_unacked = 0;
+    fn handleData(self: *Conn, stream_id: u32, payload: []const u8) !void {
+        const stream = self.findStreamRetained(stream_id) orelse {
+            // 已释放/未知的流：数据被丢弃，但必须补偿连接级窗口
+            self.sendConnWindowUpdate(payload.len);
+            return;
+        };
+        defer stream.release();
+
+        var overflow = false;
+        stream.mutex.lock();
+        if (stream.remote_closed or stream.reset_code != null) {
+            stream.mutex.unlock();
+            self.sendConnWindowUpdate(payload.len);
+            return;
         }
-        if (self.conn_recv_unacked >= window_top_up_threshold) {
-            var buf: [4]u8 = undefined;
-            std.mem.writeInt(u32, &buf, @intCast(self.conn_recv_unacked), .big);
-            self.writeFrame(0x8, 0, 0, &buf) catch {};
-            self.conn_recv_unacked = 0;
+        if (stream.buf.items.len + payload.len > max_stream_buf) {
+            stream.reset_code = 0xb; // ENHANCE_YOUR_CALM
+            overflow = true;
+        } else {
+            stream.buf.appendSlice(self.alloc, payload) catch return Error.OutOfMemory;
         }
+        stream.cond.broadcast();
+        stream.mutex.unlock();
+
+        if (overflow) {
+            self.rstStream(stream, 0xb);
+            self.sendConnWindowUpdate(payload.len);
+        }
+        // 流级窗口在消费（recvMessage）后由 onStreamConsumed 补偿
     }
 
     /// HEADERS / CONTINUATION 处理：跨帧拼接完整后解码并投递给流。
@@ -495,7 +695,8 @@ pub const Conn = struct {
             }
             self.alloc.free(headers);
         }
-        const stream = self.findStream(stream_id) orelse return;
+        const stream = self.findStreamRetained(stream_id) orelse return;
+        defer stream.release();
         stream.mutex.lock();
         defer stream.mutex.unlock();
         for (headers) |h| {
@@ -512,12 +713,16 @@ pub const Conn = struct {
     }
 
     fn handleRstStream(self: *Conn, stream_id: u32) void {
-        const stream = self.findStream(stream_id) orelse return;
+        const stream = self.findStreamRetained(stream_id) orelse return;
+        defer stream.release();
         stream.mutex.lock();
-        defer stream.mutex.unlock();
         stream.remote_closed = true;
         if (stream.reset_code == null) stream.reset_code = 0;
         stream.cond.broadcast();
+        stream.mutex.unlock();
+        self.windows_mutex.lock();
+        self.windows_cond.broadcast();
+        self.windows_mutex.unlock();
     }
 
     fn handleSettings(self: *Conn, flags: u8, payload: []const u8) !void {
@@ -539,10 +744,13 @@ pub const Conn = struct {
             }
         }
         if (window_delta != 0) {
+            // 锁顺序约定：streams_mutex -> windows_mutex
+            self.streams_mutex.lock();
+            defer self.streams_mutex.unlock();
             self.windows_mutex.lock();
             defer self.windows_mutex.unlock();
-            for (&self.streams) |*s| {
-                if (s.in_use) s.send_window += window_delta;
+            for (self.streams) |slot| {
+                if (slot) |s| s.send_window += window_delta;
             }
             self.windows_cond.broadcast();
         }
@@ -559,21 +767,27 @@ pub const Conn = struct {
         if (payload.len != 4) return;
         const inc: i64 = @intCast(std.mem.readInt(u32, payload[0..4], .big) & 0x7fffffff);
         if (inc == 0) return;
+        if (stream_id != 0) {
+            // 锁顺序约定：streams_mutex -> windows_mutex
+            self.streams_mutex.lock();
+            defer self.streams_mutex.unlock();
+            self.windows_mutex.lock();
+            defer self.windows_mutex.unlock();
+            for (self.streams) |slot| {
+                if (slot) |s| {
+                    if (s.id == stream_id) {
+                        s.send_window += inc;
+                        break;
+                    }
+                }
+            }
+            self.windows_cond.broadcast();
+            return;
+        }
         self.windows_mutex.lock();
         defer self.windows_mutex.unlock();
-        if (stream_id == 0) {
-            self.conn_send_window += inc;
-        } else if (self.findStream(stream_id)) |s| {
-            s.send_window += inc;
-        }
+        self.conn_send_window += inc;
         self.windows_cond.broadcast();
-    }
-
-    fn findStream(self: *Conn, id: u32) ?*Stream {
-        for (&self.streams) |*s| {
-            if (s.in_use and s.id == id) return s;
-        }
-        return null;
     }
 };
 

@@ -62,6 +62,28 @@ pub fn main(init: std.process.Init) !void {
     var flag_report_delay: ?u32 = null;
     var want_insecure_flag = false;
 
+    // 子命令识别（urfave/cli 语义：全局 -c/--config 旗标可出现在子命令前后）
+    var subcommand: ?[]const u8 = null;
+    var subcommand_idx: ?usize = null;
+    var scan_i: usize = 1;
+    while (scan_i < argv.len) : (scan_i += 1) {
+        const a: []const u8 = argv[scan_i];
+        if (std.mem.eql(u8, a, "-c") or std.mem.eql(u8, a, "--config") or
+            std.mem.eql(u8, a, "-s") or std.mem.eql(u8, a, "--server") or
+            std.mem.eql(u8, a, "-p") or std.mem.eql(u8, a, "--password") or
+            std.mem.eql(u8, a, "--uuid") or std.mem.eql(u8, a, "--report-delay"))
+        {
+            scan_i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "service") or std.mem.eql(u8, a, "edit")) {
+            subcommand = a;
+            subcommand_idx = scan_i;
+            break;
+        }
+        if (!std.mem.startsWith(u8, a, "-")) break;
+    }
+
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
         const arg: []const u8 = argv[i];
@@ -115,11 +137,21 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // 子命令：service <action> / edit（Go agent 同款）
-    if (argv.len > 1) {
-        const first = argv[1];
-        // 跳过 -c/--config 旗标找子命令（urfave/cli 语义：全局旗标可出现在子命令前）
-        if (std.mem.eql(u8, first, "service")) {
-            const action = if (argv.len > 2 and !std.mem.startsWith(u8, argv[2], "-")) argv[2] else "";
+    if (subcommand) |sub| {
+        if (std.mem.eql(u8, sub, "service")) {
+            // service [flags] <action>：action 是子命令后的第一个非旗标参数
+            var action: []const u8 = "";
+            var j: usize = (subcommand_idx orelse 1) + 1;
+            while (j < argv.len) : (j += 1) {
+                const a: []const u8 = argv[j];
+                if (std.mem.eql(u8, a, "-c") or std.mem.eql(u8, a, "--config")) {
+                    j += 1;
+                    continue;
+                }
+                if (std.mem.startsWith(u8, a, "-")) continue;
+                action = a;
+                break;
+            }
             commands.runService(alloc, action, flag_config orelse "") catch |err| {
                 writeOut(2, "service: ");
                 writeOut(2, @errorName(err));
@@ -127,7 +159,7 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             };
             return;
-        } else if (std.mem.eql(u8, first, "edit")) {
+        } else if (std.mem.eql(u8, sub, "edit")) {
             const path = flag_config orelse (config_mod.defaultPath(alloc) orelse "");
             commands.editAgentConfig(alloc, path) catch |err| {
                 writeOut(2, "edit: ");
